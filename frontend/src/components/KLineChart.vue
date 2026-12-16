@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
-import type { Bar } from '@/api'
+import type { Bar, Chan } from '@/api'
 
-const props = defineProps<{ bars: Bar[] }>()
+const props = defineProps<{ bars: Bar[]; chan?: Chan | null; showChan?: boolean }>()
 const canvas = ref<HTMLCanvasElement | null>(null)
 
 /** 画布上的颜色一律读自 design token（docs/11 §3.1）：写死 #ff453a/#30d158 就是把深色档的
@@ -16,6 +16,9 @@ function tokens(el: HTMLElement) {
     down: pick('--zx-down', '#1a8a4a'),
     grid: pick('--zx-stroke', 'rgba(15,23,42,.10)'),
     label: pick('--zx-text-2', '#5b6472'),
+    ink: pick('--zx-text', '#14161c'),
+    warn: pick('--zx-warn', '#b26a00'),
+    surface: pick('--zx-surface-solid', '#ffffff'),
   }
 }
 
@@ -89,6 +92,80 @@ function draw() {
     }
   }
 
+  // ── 缠论叠加（笔级别，服务端算好）：中枢框在K线之下，笔与买卖点在上 ──
+  // 下标与 bars 同坐标（服务端已换算），起点可为负（结构始于展示区外），画线裁剪到图内。
+  if (props.showChan && props.chan) {
+    const chan = props.chan
+    const x = (index: number) => pad.left + step * (index + 0.5)
+    const clipX = (index: number) => Math.min(Math.max(x(index), pad.left), width - pad.right)
+
+    for (const z of chan.zhongshus) {
+      const x1 = clipX(z.start_index)
+      const x2 = clipX(z.end_index)
+      ctx.save()
+      ctx.globalAlpha = 0.1
+      ctx.fillStyle = t.warn
+      ctx.fillRect(x1, y(z.zg), x2 - x1, y(z.zd) - y(z.zg))
+      ctx.globalAlpha = z.confirmed ? 0.65 : 0.4
+      ctx.strokeStyle = t.warn
+      ctx.setLineDash(z.confirmed ? [] : [4, 3])
+      ctx.strokeRect(x1, y(z.zg), x2 - x1, y(z.zd) - y(z.zg))
+      ctx.restore()
+    }
+
+    for (const bi of chan.bis) {
+      ctx.save()
+      ctx.strokeStyle = t.ink
+      ctx.globalAlpha = bi.confirmed ? 0.72 : 0.45
+      ctx.lineWidth = 1.4
+      // 未完成笔虚线：端点还会延伸，不能画得和已确认的笔一样实。
+      ctx.setLineDash(bi.confirmed ? [] : [5, 4])
+      ctx.beginPath()
+      ctx.moveTo(clipX(bi.start_index), y(bi.start_price))
+      ctx.lineTo(clipX(bi.end_index), y(bi.end_price))
+      ctx.stroke()
+      ctx.restore()
+    }
+
+    // 买卖点：买红卖绿（A股红涨绿跌口径），三角+文字；未确认空心。
+    // 相邻信号标签纵向错开，避免叠成一团不可读。
+    const placed: { x: number; y: number }[] = []
+    for (const signal of chan.signals) {
+      const buy = signal.kind.startsWith('buy') || signal.kind === 'divergence_buy'
+      const color = buy ? t.up : t.down
+      const sx = x(signal.index)
+      const sy = y(signal.price)
+      const dir = buy ? 1 : -1
+      ctx.save()
+      ctx.strokeStyle = color
+      ctx.fillStyle = color
+      ctx.lineWidth = 1.4
+      ctx.beginPath()
+      ctx.moveTo(sx, sy + dir * 4)
+      ctx.lineTo(sx - 5, sy + dir * 13)
+      ctx.lineTo(sx + 5, sy + dir * 13)
+      ctx.closePath()
+      if (signal.confirmed) ctx.fill()
+      else ctx.stroke()
+      let ly = sy + dir * 24
+      for (const p of placed) {
+        if (Math.abs(p.x - sx) < 34 && Math.abs(p.y - ly) < 13) ly = p.y + dir * 13
+      }
+      // 标签不许画出图外：贴边时翻到信号点另一侧。
+      if (ly > height - pad.bottom - 2) ly = sy - 16
+      if (ly < pad.top + 10) ly = sy + 24
+      placed.push({ x: sx, y: ly })
+      ctx.font = 'bold 11px -apple-system, "PingFang SC", sans-serif'
+      ctx.textAlign = 'center'
+      ctx.strokeStyle = t.surface
+      ctx.lineWidth = 3
+      ctx.strokeText(signal.label, sx, ly)
+      ctx.fillText(signal.label, sx, ly)
+      ctx.restore()
+    }
+    ctx.textAlign = 'left'
+  }
+
   ctx.fillStyle = t.label
   const last = view[view.length - 1].date
   const first = view[0].date
@@ -114,7 +191,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', schedule)
   observer?.disconnect()
 })
-watch(() => props.bars, schedule, { deep: true })
+watch(() => [props.bars, props.chan, props.showChan], schedule, { deep: true })
 </script>
 
 <template>

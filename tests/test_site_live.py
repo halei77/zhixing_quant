@@ -378,11 +378,7 @@ def test_daily_sina_primary(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_daily_sina_empty_falls_back_to_ngw_daily(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(akshare_fetch, "daily_frame", lambda *_a, **_k: [])
-    ngw = FakeNgw(
-        KlinePage(
-            rows=tuple(ngw_daily_rows("20261108", "20261111")), exhausted=False
-        )
-    )
+    ngw = FakeNgw(KlinePage(rows=tuple(ngw_daily_rows("20261108", "20261111")), exhausted=False))
     bars = make_daily(ngw=ngw)("300308", DSTART, DEND)
     # 日K走 type=5；窗口外的行（11-08）被筛掉；分 → 元
     assert ngw.kline_kwargs and ngw.kline_kwargs[0]["ktype"] == "5"

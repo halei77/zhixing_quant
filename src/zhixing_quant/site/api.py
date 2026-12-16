@@ -32,7 +32,7 @@ from zhixing_quant import config
 from zhixing_quant.domain.calendar import TradingCalendar
 from zhixing_quant.domain.security import Listing
 from zhixing_quant.domain.symbol import UnknownCode, normalize_code
-from zhixing_quant.site import live, prompt, search, templates
+from zhixing_quant.site import chan, live, prompt, search, templates
 from zhixing_quant.site.search import search_indexes
 from zhixing_quant.site.templates import Selection
 from zhixing_quant.sources.akshare.calendar import load_calendar
@@ -40,6 +40,8 @@ from zhixing_quant.sources.akshare.master import read_master
 
 #: 06 §四 那句"上限 10 只"里的 10。它是产品口径，不是"这一页显示几条"，所以不从请求里来。
 RECENT_CAP = 10
+#: 缠论（笔级别）计算窗口：展示 120 根、计算 500 根，早期结构才不缺前文。
+CHAN_BASIS_BARS = 500
 #: 搜索一次回几条（下拉框容量），以及它的天花板——字典只有四千多只，而这是公网。
 SEARCH_LIMIT = 20
 SEARCH_MAX = 50
@@ -312,13 +314,20 @@ def create_app(
         """
         if kind == "stock":
             code = _known(code, names)
-        bars = prompt.read_kline(code, days=days, kind=kind, daily_source=daily_source)
+        # 缠论结构要够长的历史才完整（中枢/背驰都看前文）：计算窗口取 500 根，
+        # 展示仍是请求的 days 根，chan 的下标在纯层换算到展示坐标。一次取数
+        # 两处用，不为指标再打一遍活取源。
+        wide = prompt.read_kline(
+            code, days=max(days, CHAN_BASIS_BARS), kind=kind, daily_source=daily_source
+        )
+        bars = wide[-days:]
         return {
             "kind": kind,
             "code": code,
             "bars": bars,
             # 面板那一行的展示值（含涨跌幅）在纯层算好，壳只搬不改（ADR-0013 决定 5）。
             "quote": prompt.quote_of(bars),
+            "chan": _chan_payload(wide, display=len(bars)),
         }
 
     @app.get("/api/recent")
@@ -332,6 +341,17 @@ def create_app(
         return {"entries": recent.record(code, names[code], at=_now())}
 
     return app
+
+
+def _chan_payload(wide: list[dict[str, object]], *, display: int) -> dict[str, object] | None:
+    """缠论字段：纯层算，壳只搬。算失败降级为 None 并记日志——指标是附加信息，
+    不能拖垮 K线本身（页面没有 chan 就只画K线）。"""
+    try:
+        result = chan.analyze(chan.candles_of(wide))
+        return chan.to_payload(result, basis_bars=len(wide), display_offset=len(wide) - display)
+    except Exception as exc:
+        print(f"缠论计算失败，降级为无指标：{exc!r}", file=sys.stderr)
+        return None
 
 
 def _known(text: str, names: Mapping[str, str]) -> str:

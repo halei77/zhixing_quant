@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 
-import { api, type Bar, type Entry, type Hit, type Quote, type Template } from '@/api'
+import { api, type Bar, type Chan, type Entry, type Hit, type Quote, type Template } from '@/api'
+import ChanSubChart from '@/components/ChanSubChart.vue'
 import KLineChart from '@/components/KLineChart.vue'
 
 const THEME_KEY = 'zx.site.theme'
@@ -57,6 +58,9 @@ const selected = ref<{ code: string; name: string; kind: 'stock' | 'index' } | n
 const bars = ref<Bar[]>([])
 // 面板那一行的展示值由服务端算好、格式化好（docs/11 §六-2）——壳不再自己推涨跌幅、不再自己 toFixed。
 const quote = ref<Quote | null>(null)
+// 缠论（笔级别）：服务端算好随 K线回传；开关只管画不画，不重新请求。
+const chan = ref<Chan | null>(null)
+const showChan = ref(true)
 
 const templates = ref<Template[]>([])
 const templateName = ref('')
@@ -177,6 +181,7 @@ async function pick(hit: Hit) {
   selected.value = { code: hit.code, name: hit.name, kind: hit.kind }
   bars.value = []
   quote.value = null
+  chan.value = null
   text.value = ''
   tokens.value = null
   warn.value = ''
@@ -214,6 +219,7 @@ async function loadQuote() {
     const body = await api.kline(target.code, target.kind, 120)
     bars.value = body.bars
     quote.value = body.quote
+    chan.value = body.chan
     connected.value = true
     if (body.bars.length === 0) {
       say(`${target.name} 在盘上还没有日线数据——它在回填队列里，晚些再看`)
@@ -223,6 +229,7 @@ async function loadQuote() {
   } catch (error) {
     bars.value = []
     quote.value = null
+    chan.value = null
     handleError(error)
   }
 }
@@ -480,7 +487,33 @@ onUnmounted(() => {
           </div>
 
           <div v-if="bars.length" class="mt-3">
-            <KLineChart :bars="bars" />
+            <div v-if="chan" class="flex items-center justify-between pb-1">
+              <p class="text-[13px]" style="color: var(--zx-text-2)">
+                缠论（{{ chan.level }} · 基于近 {{ chan.basis_bars }} 根日K）
+              </p>
+              <button
+                type="button"
+                class="pill whitespace-nowrap"
+                :aria-pressed="showChan"
+                @click="showChan = !showChan"
+              >
+                {{ showChan ? '隐藏缠论' : '显示缠论' }}
+              </button>
+            </div>
+            <KLineChart :bars="bars" :chan="chan" :show-chan="showChan" />
+            <template v-if="chan && showChan">
+              <ChanSubChart :bars="bars" :chan="chan" />
+              <p class="pt-1 text-xs leading-5" style="color: var(--zx-text-2)">
+                笔连线 · 橙框为中枢（ZG/ZD）· 红三角买点、绿三角卖点（一/二/三买、类二买）·
+                空心/虚线为未确认（最后一笔未完成，信号还会变）· 副图橙底为背驰段。不构成投资建议。
+              </p>
+              <p v-if="chan.latest_signal" class="num pt-0.5 text-[13px]">
+                最近信号：{{ chan.latest_signal.label }} · {{ chan.latest_signal.date }} ·
+                {{ chan.latest_signal.price.toFixed(2) }} ·
+                {{ chan.latest_signal.confirmed ? '已确认' : '未确认' }} ——
+                {{ chan.latest_signal.reason }}
+              </p>
+            </template>
           </div>
 
           <dl v-if="quote" class="num mt-2.5 grid grid-cols-4 gap-2 text-center">

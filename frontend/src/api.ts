@@ -44,6 +44,46 @@ export interface Quote {
   volume: string
 }
 
+/** 缠论（笔级别）结构：服务端纯层算好，下标已换算到展示 bars 坐标（可为负，画线裁剪）。 */
+export interface ChanBi {
+  start_index: number
+  end_index: number
+  start_price: number
+  end_price: number
+  direction: 'up' | 'down'
+  confirmed: boolean
+}
+
+export interface ChanZhongshu {
+  start_index: number
+  end_index: number
+  zg: number
+  zd: number
+  confirmed: boolean
+}
+
+export interface ChanSignal {
+  kind: string
+  label: string
+  index: number
+  date: string
+  price: number
+  confirmed: boolean
+  reason: string
+  bi_start_index: number
+  bi_end_index: number
+}
+
+export interface Chan {
+  level: string
+  basis_bars: number
+  bis: ChanBi[]
+  zhongshus: ChanZhongshu[]
+  signals: ChanSignal[]
+  macd: { dif: number; dea: number; bar: number }[]
+  latest_signal: ChanSignal | null
+}
+
 export interface PromptResult {
   text: string
   tokens: number
@@ -81,7 +121,7 @@ export const api = {
     call<{ hits: Hit[] }>('GET', `/api/search?q=${encodeURIComponent(q)}&limit=${limit}`),
   templates: () => call<{ templates: Template[] }>('GET', '/api/templates'),
   kline: (code: string, kind: string, days = 120) =>
-    call<{ bars: Bar[]; quote: Quote | null }>(
+    call<{ bars: Bar[]; quote: Quote | null; chan: Chan | null }>(
       'GET',
       `/api/kline?code=${encodeURIComponent(code)}&kind=${kind}&days=${days}`,
     ),

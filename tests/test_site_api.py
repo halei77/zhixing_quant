@@ -28,6 +28,7 @@ from pydantic import ValidationError
 
 from tests.fakes import bar, snapshot_root
 from zhixing_quant import config
+from zhixing_quant.domain.bar import Bar
 from zhixing_quant.domain.calendar import TradingCalendar
 from zhixing_quant.domain.security import Listing
 from zhixing_quant.site import api, templates, tokens
@@ -395,7 +396,7 @@ def test_kline_prefers_the_live_daily_source(trace: Path) -> None:
     """2026-11-11 改版：个股 K线给了活取源就出活取的数，不再是盘上那份（盘上今天没种行）。"""
     from tests.fakes import bar as fake_bar
 
-    def fake_source(code: str, start: date, end: date) -> list:  # noqa: ARG001
+    def fake_source(code: str, start: date, end: date) -> list[Bar]:  # noqa: ARG001
         return [fake_bar(date.today(), 123.0)]
 
     app = api.create_app(
@@ -998,3 +999,15 @@ def test_the_assembly_serves_whichever_frontend_it_is_given(trace: Path, tmp_pat
     served = anonymous.get("/assets/app.js")
     assert served.status_code == 200
     assert "console.log(1)" in served.text, "发出来的不是注入目录里的那份，说明 static_dir 没被用上"
+
+
+def test_kline_carries_chan_indicator(client: TestClient, root: Path) -> None:
+    """缠论字段随 K线一起回：笔级别标注、MACD 与展示 bars 对齐。"""
+    from tests.fakes import bar as fake_bar
+
+    today = date.today()
+    store_bars([fake_bar(today, 99.5)], dataset=layout.DAILY, root=root)
+    body = client.get("/api/kline", params={"code": "600519", "days": 5}).json()
+    assert body["chan"]["level"] == "笔级别"
+    assert len(body["chan"]["macd"]) == len(body["bars"])
+    assert body["chan"]["basis_bars"] >= len(body["bars"])
