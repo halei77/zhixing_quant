@@ -4,6 +4,9 @@
 K线查询这个**查看面**（`prompt.read_kline`）——sina 日线主、ngw 日线兜底，护栏
 （缓存/令牌桶/并发闸/单飞）与分钟源同一套常量。模板生成的日线段不在此列：那条路
 仍读干净区（ADR-0026 的可复现纪律不放宽），本层也不因此获得碰盘的资格。
+指数日K活取源（`make_index_daily_source`）是第三个入口，同为查看面：sina 指数
+日线（`stock_zh_index_daily`）单源，护栏与个股日K共用同一套实现，活取回空由
+调用方退回参考表 `index_daily` 兜底。
 
 组合根装配（ADR-0012 决定 1）：`zx-site` 的 `main()` 里 `make_minute_source()` 造一个带
 缓存与限速的闭包，作为 `minute_source` 注入 `prompt.build`——`build` 层依旧不自己起 HTTP，
@@ -19,8 +22,12 @@ reports/source-probe/2026-09-25-site-live-minute-sources.md）：
 2. **实时的降级阶梯裁短**：NgwClient 默认阶梯 (5,15,45) 最坏 ≈125s，生成请求等不起——
    这里给 client 传 (5,)：一发退避不成即弃；兜底也失败由调用方出交代（ADR-0020）。
 3. **"抓不到"不只有异常和空帧**：指数/退市/北交所票 sina 会回一整帧陈旧数据（实测末根
-   停在 2009/2020/上月）——不抛不空。这类行被窗口筛选自然清空（模板要的那几天一行都没有
-   → 交代），本层不造第二判据；对陈旧行再抓 ngw 只会多花一秒拿回同样的旧数据。
+   停在 2009/2020/上月）——不抛不空。分钟段这类行被窗口筛选自然清空（模板要的那几天
+   一行都没有 → 交代），本层不造第二判据；对陈旧行再抓 ngw 只会多花一秒拿回同样的
+   旧数据。指数日K的窗口有 500 根缠论前文那么宽，陈旧帧筛不空，所以那条路多一道
+   末根日期判据（`INDEX_STALE_TOLERANCE_DAYS`）：末根明显早于窗口末端就当回空，
+   退回参考表。2026-12-17 实测名册 7 只指数走 `stock_zh_index_daily` 末根均为
+   2026-12-16（前一交易日），不是陈旧帧；判据防的是将来某天源又回旧帧。
 """
 
 from __future__ import annotations
@@ -34,10 +41,11 @@ from datetime import date, datetime
 from datetime import time as time_of
 from typing import Protocol
 
-from zhixing_quant.domain.bar import Bar, BarDraft
-from zhixing_quant.site.prompt import DailySource, MinuteSource
+from zhixing_quant.domain.bar import Bar, BarDraft, not_finite, ohlc_violations
+from zhixing_quant.site.prompt import DailySource, IndexDailySource, MinuteSource
 from zhixing_quant.sources.akshare import fetch as akshare_fetch
 from zhixing_quant.sources.akshare.daily import daily_drafts as akshare_daily_drafts
+from zhixing_quant.sources.akshare.daily import index_daily_drafts as akshare_index_drafts
 from zhixing_quant.sources.jobs.minute import NGW_PERIOD, VIA_NGW, Grabbed, drafts_for
 from zhixing_quant.sources.ngw import client as ngw_client
 from zhixing_quant.sources.ngw import daily as ngw_daily
@@ -61,6 +69,10 @@ RATE_PER_MIN = 20.0
 MAX_CONCURRENCY = 4
 #: 排队预算（秒）：排不进/等不起 = 本次没取到（返回空，段出交代），不 500、不假数。
 QUEUE_BUDGET = 20.0
+#: 指数活取的陈旧帧容忍（日历天）：末根比窗口末端早超过这个数 = 源回了旧帧，当回空。
+#: 下限由最长假期定（春节连周末约 11 天，末根停在节前是正常形状）；上限由实测陈旧帧
+#: 定（"停在上月"约 30 天）。20 天在两者之间留足余量，又不让两周前的价冒充活取。
+INDEX_STALE_TOLERANCE_DAYS = 20
 
 
 class NgwLike(Protocol):
@@ -242,6 +254,85 @@ def make_minute_source(
     return fetch_minute
 
 
+def _arm_socket_timeout() -> None:
+    """akshare 内部 requests 不带 timeout：全局 socket 默认值是唯一挂死防线（模块说明规矩 1）。"""
+    if socket.getdefaulttimeout() is None:
+        socket.setdefaulttimeout(SINA_SOCKET_TIMEOUT)
+
+
+def _guarded_daily[T](
+    grab: Callable[[str, date, date], tuple[T, ...]],
+    *,
+    clock: Callable[[], float],
+    now: Callable[[], datetime],
+    sleeper: Callable[[float], None],
+    rate_per_min: float,
+) -> Callable[[str, date, date], list[T]]:
+    """日K查看面的护栏：缓存/令牌桶/并发闸/单飞，个股与指数共用同一份实现。
+
+    两条路各自只有 `grab`（一次源请求）不同；护栏抄两遍迟早漂成两套限速口径，
+    所以收在这里。各自装配一份桶与缓存——个股与指数的请求量互不挤占对方的额度。
+    一切失败收敛成空：退回读盘兜底还是开天窗是调用方（`read_kline`）的决定。
+    """
+    bucket = _Bucket(rate_per_min, clock=clock, sleeper=sleeper)
+    slots = threading.BoundedSemaphore(MAX_CONCURRENCY)
+    guard = threading.Lock()
+    cache: OrderedDict[tuple[str, date, date], tuple[float, tuple[T, ...]]] = OrderedDict()
+    inflight: dict[tuple[str, date, date], threading.Event] = {}
+
+    def _ttl() -> float:
+        return CACHE_TTL_TRADING if _trading_now(now()) else CACHE_TTL_QUIET
+
+    def _fresh(key: tuple[str, date, date]) -> tuple[T, ...] | None:
+        with guard:
+            hit = cache.get(key)
+            if hit is None:
+                return None
+            if clock() - hit[0] > _ttl():
+                cache.pop(key, None)
+                return None
+            cache.move_to_end(key)
+            return hit[1]
+
+    def fetch(code: str, start: date, end: date) -> list[T]:
+        key = (code, start, end)
+        if not bucket.take(QUEUE_BUDGET):
+            return []
+        fresh = _fresh(key)
+        if fresh is not None:
+            return list(fresh)
+        leader = False
+        with guard:
+            blocker = inflight.get(key)
+            if blocker is None:
+                inflight[key] = threading.Event()
+                leader = True
+        if not leader:
+            assert blocker is not None  # 同一把锁下取的 blocker：不是 leader 就说明它当时在场
+            if not blocker.wait(QUEUE_BUDGET):
+                return []
+            fresh = _fresh(key)
+            return list(fresh) if fresh is not None else []
+        try:
+            with slots:
+                bars = grab(code, start, end)
+        except Exception:
+            return []  # 未预期错误同样收敛成空：查看面不因组件挂掉而 500
+        finally:
+            with guard:
+                done = inflight.pop(key, None)
+            if done is not None:
+                done.set()
+        with guard:
+            cache[key] = (clock(), bars)
+            cache.move_to_end(key)
+            while len(cache) > CACHE_FRAMES:
+                cache.popitem(last=False)
+        return list(bars)
+
+    return fetch
+
+
 def make_daily_source(
     *,
     clock: Callable[[], float] = time.monotonic,
@@ -257,18 +348,9 @@ def make_daily_source(
     本就是不复权口径，不需要组合根再换算。失败一律收敛成空：退回读盘兜底还是开
     天窗是调用方（`read_kline`）的决定，本层只负责「这次源给没给」。
     """
-    if socket.getdefaulttimeout() is None:
-        socket.setdefaulttimeout(SINA_SOCKET_TIMEOUT)
+    _arm_socket_timeout()
     client = ngw or ngw_client.NgwClient(interval=NGW_LIVE_INTERVAL, backoff=NGW_LIVE_BACKOFF)
-    bucket = _Bucket(rate_per_min, clock=clock, sleeper=sleeper)
-    slots = threading.BoundedSemaphore(MAX_CONCURRENCY)
-    guard = threading.Lock()
-    cache: OrderedDict[tuple[str, date, date], tuple[float, tuple[Bar, ...]]] = OrderedDict()
-    inflight: dict[tuple[str, date, date], threading.Event] = {}
     innercodes: dict[str, str] = {}
-
-    def _ttl() -> float:
-        return CACHE_TTL_TRADING if _trading_now(now()) else CACHE_TTL_QUIET
 
     def _to_bars(drafts: Sequence[BarDraft]) -> tuple[Bar, ...]:
         bars: list[Bar] = []
@@ -310,52 +392,63 @@ def make_daily_source(
             if start <= bar.trade_date <= end
         )
 
-    def fetch_daily(code: str, start: date, end: date) -> list[Bar]:
-        """`DailySource` 契约。一切失败收敛成空——查看面不因一个组件挂掉而 500。"""
-        key = (code, start, end)
-        if not bucket.take(QUEUE_BUDGET):
-            return []
-        fresh = _fresh(key)
-        if fresh is not None:
-            return list(fresh)
-        leader = False
-        with guard:
-            blocker = inflight.get(key)
-            if blocker is None:
-                inflight[key] = threading.Event()
-                leader = True
-        if not leader:
-            assert blocker is not None  # 同一把锁下取的 blocker：不是 leader 就说明它当时在场
-            if not blocker.wait(QUEUE_BUDGET):
-                return []
-            fresh = _fresh(key)
-            return list(fresh) if fresh is not None else []
+    return _guarded_daily(_grab, clock=clock, now=now, sleeper=sleeper, rate_per_min=rate_per_min)
+
+
+def make_index_daily_source(
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    now: Callable[[], datetime] = datetime.now,
+    sleeper: Callable[[float], None] = time.sleep,
+    rate_per_min: float = RATE_PER_MIN,
+) -> IndexDailySource:
+    """造指数日K活取源：给 K线查询的指数页用，护栏与个股日K同一套（`_guarded_daily`）。
+
+    sina 指数日线（akshare `stock_zh_index_daily`）单源——ngw 的 innercode 是个股
+    代码空间，指数没有第二源，失败就回空、由 `read_kline` 退回参考表 `index_daily`。
+    交出的是 BarDraft（源不给成交额，`amount=None`，见 `prompt.IndexDailySource`），
+    价格是原始点位、`volume` 已换成手。窗口由调用方给（缠论 500 根前文靠它），
+    源回全史、抓取层按窗口筛。
+    """
+    _arm_socket_timeout()
+
+    def _sound(draft: BarDraft) -> bool:
+        """查看面收行判据：字段齐、价格为正、OHLC 有序——与 Bar 契约同一组不变量，
+        只少 amount 那一格（源不给）。脏行丢掉，不让一根坏K线拖垮整页缠论。"""
+        prices = (draft.open, draft.high, draft.low, draft.close)
+        if draft.trade_date is None or draft.volume is None:
+            return False
+        if any(price is None or price <= 0 for price in prices):
+            return False
+        open_, high, low, close = (float(price) for price in prices if price is not None)
+        if not_finite(open_, high, low, close, draft.volume) or draft.volume < 0:
+            return False
+        return not ohlc_violations(open_, high, low, close)
+
+    def _grab(code: str, start: date, end: date) -> tuple[BarDraft, ...]:
+        """一次源请求（闸内）：sina 指数日线 → 窗口/脏行筛 → 陈旧帧判据。"""
         try:
-            with slots:
-                bars = _grab(code, start, end)
+            rows = akshare_fetch.index_daily_frame(code, start, end)
         except Exception:
-            return []  # 未预期错误同样收敛成空
-        finally:
-            with guard:
-                done = inflight.pop(key, None)
-            if done is not None:
-                done.set()
-        with guard:
-            cache[key] = (clock(), bars)
-            cache.move_to_end(key)
-            while len(cache) > CACHE_FRAMES:
-                cache.popitem(last=False)
-        return list(bars)
+            return ()
+        drafts = tuple(
+            sorted(
+                (
+                    draft
+                    for draft in akshare_index_drafts(rows, symbol=code)
+                    if _sound(draft)
+                    and draft.trade_date is not None
+                    and start <= draft.trade_date <= end
+                ),
+                key=lambda draft: draft.trade_date or date.min,
+            )
+        )
+        if drafts:
+            last = drafts[-1].trade_date
+            # 陈旧帧（模块说明规矩 3）：窗口宽到筛不空，末根明显早于窗口末端就当
+            # 这次源没给——退回参考表，至少那份旧得明明白白。
+            if last is not None and (end - last).days > INDEX_STALE_TOLERANCE_DAYS:
+                return ()
+        return drafts
 
-    def _fresh(key: tuple[str, date, date]) -> tuple[Bar, ...] | None:
-        with guard:
-            hit = cache.get(key)
-            if hit is None:
-                return None
-            if clock() - hit[0] > _ttl():
-                cache.pop(key, None)
-                return None
-            cache.move_to_end(key)
-            return hit[1]
-
-    return fetch_daily
+    return _guarded_daily(_grab, clock=clock, now=now, sleeper=sleeper, rate_per_min=rate_per_min)

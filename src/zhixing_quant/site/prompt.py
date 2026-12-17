@@ -20,7 +20,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from zhixing_quant import config
-from zhixing_quant.domain.bar import Bar
+from zhixing_quant.domain.bar import Bar, BarDraft
 from zhixing_quant.domain.calendar import TradingCalendar
 from zhixing_quant.site import table, templates, tokens
 from zhixing_quant.site.compose import Section, assemble
@@ -45,6 +45,13 @@ MinuteSource = Callable[[str, str, date, date], Sequence[Bar]]
 #: `MinuteSource` 同一条注入纪律——这一层不自己起 HTTP，联网装在 `site/live.py`；
 #: 没给（None）或活取回空时，K线查询退回读干净区日线（见 `read_kline`）。
 DailySource = Callable[[str, date, date], Sequence[Bar]]
+
+#: 指数日K活取源（`read_kline` 的 `kind="index"` 专用）：`(带后缀指数代码, start, end) →
+#: **原始价** BarDraft 升序`。交 Draft 不交 Bar 是因为 sina 指数接口不给成交额，
+#: `amount=None` 进不了干净区契约——查看面不落盘，如实缺一列好过编一个 0。
+#: `volume` 已由适配器换成手，与参考表 `index_daily` 同口径。注入纪律与
+#: `DailySource` 同一条；没给（None）或活取回空时退回参考表（见 `read_kline`）。
+IndexDailySource = Callable[[str, date, date], Sequence[BarDraft]]
 
 #: 大盘基准：模板里的 `index_daily` 段读**这只**指数，不是当前个股。个股代码与指数代码的
 #: 六位空间重叠（000001 既是平安银行也是上证指数），不换 symbol 就会把个股名字下不存在的
@@ -96,6 +103,27 @@ class Prompt:
     warn: str | None
 
 
+def _kline_row(
+    day: date,
+    open_: float | None,
+    high: float | None,
+    low: float | None,
+    close: float | None,
+    volume: float | None,
+    amount: float | None,
+) -> dict[str, object]:
+    """/api/kline 的一行形状，四条取数路（个股活取/读盘、指数活取/参考表）共用一份。"""
+    return {
+        "date": day.isoformat(),
+        "open": open_,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": volume,
+        "amount": amount,
+    }
+
+
 def read_kline(
     code: str,
     *,
@@ -103,6 +131,7 @@ def read_kline(
     kind: str = "stock",
     root: Path | None = None,
     daily_source: DailySource | None = None,
+    index_daily_source: IndexDailySource | None = None,
 ) -> list[dict[str, object]]:
     """K线查询（站点 2026-09-22 用户要求"能查个股与指数"）。**不复权口径**——查行情的
     人要看的是当日真实价，与提示词模板的后复权口径（ADR-0011 决定 3）是两个用途两个口径。
@@ -112,52 +141,52 @@ def read_kline(
     活取回空（源双双没给/被限速闸挡下）才退回干净区日线兜底出数，不让页面因源抖动
     开天窗。注意这只改 K线查询：**模板生成的日线段仍读盘**——那是 ADR-0026 决定 2
     的可复现纪律，不随查看面放宽。`kind="index"` 时 `code` 是带市场后缀的指数代码
-    （000001.SH，搜索结果的 kind=index 行给的就是它），数据出自参考表 `index_daily`
-    （ADR-0015），不走活取（ngw 的 innercode 是个股代码空间，指数另是一套）。
+    （000001.SH，搜索结果的 kind=index 行给的就是它）：给了 `index_daily_source`
+    同样活取优先（sina 指数日线，`site/live.py`；ngw 的 innercode 是个股代码空间，
+    指数没有那条兜底），活取回空才退回参考表 `index_daily`（ADR-0015）——参考表
+    停更时指数页不该跟着停在旧日期，活取抖动时也不该开天窗。
     返回按日期升序的 dict 序列，直接是 /api/kline 的 payload 形状。
     """
     end = date.today()
     start = end - timedelta(days=days * 2 + 10)  # 日历天多留一倍：节假日吃掉近一半
     if kind == "index":
+        if index_daily_source is not None:
+            live_rows = sorted(
+                (d for d in index_daily_source(code, start, end) if d.trade_date is not None),
+                key=lambda draft: draft.trade_date or date.min,
+            )
+            if live_rows:
+                return [
+                    _kline_row(
+                        draft.trade_date or date.min,
+                        draft.open,
+                        draft.high,
+                        draft.low,
+                        draft.close,
+                        draft.volume,
+                        draft.amount,
+                    )
+                    for draft in live_rows[-days:]
+                ]
         rows = read_table("index_daily", code, start, end, root=root)
         return [
-            {
-                "date": row.trade_date.isoformat(),
-                "open": row.open,
-                "high": row.high,
-                "low": row.low,
-                "close": row.close,
-                "volume": row.volume,
-                "amount": row.amount,
-            }
+            _kline_row(
+                row.trade_date, row.open, row.high, row.low, row.close, row.volume, row.amount
+            )
             for row in rows[-days:]
         ]
     if daily_source is not None:
         live_bars = sorted(daily_source(code, start, end), key=lambda bar: bar.trade_date)
         if live_bars:
             return [
-                {
-                    "date": bar.trade_date.isoformat(),
-                    "open": bar.open,
-                    "high": bar.high,
-                    "low": bar.low,
-                    "close": bar.close,
-                    "volume": bar.volume,
-                    "amount": bar.amount,
-                }
+                _kline_row(
+                    bar.trade_date, bar.open, bar.high, bar.low, bar.close, bar.volume, bar.amount
+                )
                 for bar in live_bars[-days:]
             ]
     bars = read_bars(code, start, end, adjust="raw", dataset=layout.DAILY, root=root)
     return [
-        {
-            "date": bar.trade_date.isoformat(),
-            "open": bar.open,
-            "high": bar.high,
-            "low": bar.low,
-            "close": bar.close,
-            "volume": bar.volume,
-            "amount": bar.amount,
-        }
+        _kline_row(bar.trade_date, bar.open, bar.high, bar.low, bar.close, bar.volume, bar.amount)
         for bar in bars[-days:]
     ]
 

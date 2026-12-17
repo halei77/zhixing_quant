@@ -31,6 +31,8 @@ from zhixing_quant.sources.rows import to_date, to_float
 
 #: 源标识（04 §三 按源打分、04 §四 日报按源分行）。改名等于给历史分数换了主语，不许随手改。
 SOURCE = "akshare_daily"
+#: 指数日线活取的源标识：与个股日线是两个 sina 接口，分开记才分得清哪边出的数。
+INDEX_SOURCE = "akshare_index_daily"
 
 
 def _factor(raw_close: float | None, hfq_close: float | None) -> float | None:
@@ -86,3 +88,19 @@ def daily_drafts(
             )
         )
     return out
+
+
+def index_daily_drafts(rows: Sequence[Mapping[str, object]], *, symbol: str) -> list[BarDraft]:
+    """指数日线源行 → 待判定的K线行。字段映射与个股同一份（`daily_drafts`），只差量纲：
+
+    - `volume` 源给的是**股**（2026-12-17 实测上证 41,306,779,500），这里 ÷100 换成
+      **手**，与参考表 `index_daily` 的 `vol` 同口径——K线查询活取与兜底两条路交出的
+      量才不会差 100 倍，面板上的量也不会因源抖动跳一档。
+    - 源不给 `amount`：留 None，不拿 0 冒充"成交额为零"（参考表那列本就可空）。
+      代价是交不出 `Bar`（干净区契约要求 amount 齐全），只能交 `BarDraft`——
+      查看面不落盘，这个形状够用，见 `prompt.IndexDailySource`。
+    """
+    return [
+        draft.model_copy(update={"volume": None if draft.volume is None else draft.volume / 100})
+        for draft in daily_drafts(rows, symbol=symbol, source=INDEX_SOURCE)
+    ]

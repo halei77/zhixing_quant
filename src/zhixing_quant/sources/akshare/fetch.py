@@ -20,7 +20,7 @@ from datetime import date
 from typing import Any
 
 from zhixing_quant.domain.symbol import Board, board_of, normalize_code
-from zhixing_quant.sources.rows import Pair, Rows
+from zhixing_quant.sources.rows import Pair, Rows, to_date
 from zhixing_quant.storage import layout
 
 #: akshare 的调用边界：函数名 + 关键字参数 → 一个 DataFrame（本模块往下不留 pandas 类型）。
@@ -91,6 +91,40 @@ def daily_frame(
         end_date=_ymd(end),
         adjust=adjust,
     )
+
+
+#: 指数代码后缀 → sina 市场前缀。指数的 6 位数字与个股空间重叠（000001 两边都是），
+#: 后缀是唯一市场事实——不许像个股那样按板块推（000001 推出来是深市平安银行）。
+_INDEX_MARKET = {"SH": "sh", "SZ": "sz"}
+
+
+def index_sina_symbol(code: str) -> str:
+    """带后缀的指数代码 → akshare `stock_zh_index_daily` 要的 `symbol`（`sh000001`）。
+
+    只认 `000001.SH` / `399001.SZ` 这一形：无后缀的 6 位数分不清指数还是个股，
+    别家后缀（`.BJ` 等）本站名册里没有——都抛错不猜，猜错的表现是安静地拿回
+    另一只证券的行情。
+    """
+    digits, dot, suffix = code.strip().partition(".")
+    market = _INDEX_MARKET.get(suffix.upper())
+    if not dot or market is None or len(digits) != 6 or not digits.isdigit():
+        raise ValueError(f"指数代码须带 .SH/.SZ 后缀，现在是 {code!r}")
+    return f"{market}{digits}"
+
+
+def index_daily_frame(code: str, start: date, end: date, *, call: AkCall | None = None) -> Rows:
+    """一帧指数日线（sina `stock_zh_index_daily`，不复权——指数没有复权一说）。
+
+    源**没有窗口参数**，一次回全史（2026-12-17 实测上证 8786 行、末根 2026-12-16，
+    7 只名册指数末根同日）；窗口在这里筛，免得调用方为 500 根缠论窗口去归一
+    八千多行。日期归一不出来的行放不进任何窗口，一并筛掉（适配层本来也会丢）。
+    行形状：`date/open/high/low/close/volume`，**没有 `amount`**，`volume` 单位股
+    ——量纲换算在适配器（`daily.index_daily_drafts`）。
+    """
+    rows = _rows("stock_zh_index_daily", call, symbol=index_sina_symbol(code))
+    return [
+        row for row in rows if (day := to_date(row.get("date"))) is not None and start <= day <= end
+    ]
 
 
 def fetch_daily(code: str, start: date, end: date, *, call: AkCall | None = None) -> Pair:

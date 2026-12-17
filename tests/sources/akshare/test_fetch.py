@@ -89,6 +89,45 @@ def test_daily_frame_passes_adjust_through_untouched() -> None:
     assert call.kwargs[0]["adjust"] == "hfq"
 
 
+@pytest.mark.parametrize(
+    ("code", "symbol"),
+    [
+        ("000001.SH", "sh000001"),  # 上证指数：按板块推会推成 sz（平安银行），后缀才是事实
+        ("399001.SZ", "sz399001"),  # 深证成指
+        ("399006.SZ", "sz399006"),  # 创业板指
+        ("000688.SH", "sh000688"),  # 科创50
+        ("000300.SH", "sh000300"),  # 沪深300
+        ("000905.SH", "sh000905"),  # 中证500
+        ("000016.SH", "sh000016"),  # 上证50
+    ],
+)
+def test_index_symbol_comes_from_the_suffix_not_the_board(code: str, symbol: str) -> None:
+    """名册 7 只指数（search.INDEXES）的后缀 → sina symbol，逐只钉死。"""
+    assert fetch.index_sina_symbol(code) == symbol
+
+
+@pytest.mark.parametrize("code", ["000001", "399006", "000001.BJ", "sh000001", "00001.SH"])
+def test_an_index_code_without_a_market_suffix_never_reaches_the_network(code: str) -> None:
+    """无后缀分不清指数还是个股；猜错的表现是安静地拿回另一只证券的行情。"""
+    with pytest.raises(ValueError, match="指数代码须带"):
+        fetch.index_sina_symbol(code)
+
+
+def test_index_daily_frame_sends_only_the_symbol_and_filters_the_window() -> None:
+    """源无窗口参数、一次回全史：只发 symbol，窗口在抓取层筛（免得归一八千多行）。"""
+    call = Recorder(
+        [
+            {"date": date(2023, 12, 29), "close": 2974.93},
+            {"date": DAY1, "close": 2962.28},
+            {"date": DAY2, "close": 2790.83},
+            {"date": date(2024, 2, 1), "close": 2703.71},
+        ]
+    )
+    rows = fetch.index_daily_frame("000001.SH", DAY1, DAY2, call=call)
+    assert call.kwargs == [{"symbol": "sh000001"}]
+    assert [row["date"] for row in rows] == [DAY1, DAY2]
+
+
 def test_daily_pulls_both_frames_in_one_call() -> None:
     """两帧的顺序就是 `Fetcher` 契约的顺序：(不复权, 后复权)。装反了因子会算成倒数。"""
     call = Recorder([{"close": 1685.01}], [{"close": 13601.13}])

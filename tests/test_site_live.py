@@ -408,3 +408,94 @@ def test_daily_cache_hits_within_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
     assert source("300308", DSTART, DEND)
     assert source("300308", DSTART, DEND)
     assert calls == 1
+
+
+# ── 指数日K活取源（K线查询指数页改活取，参考表兜底）──────────────────────────────
+
+
+def sina_index_rows(*days: date) -> list[dict[str, Any]]:
+    """sina 指数日线帧形状（实测：无 amount 列，volume 单位股）。"""
+    return [
+        {
+            "date": day,
+            "open": 3608.43,
+            "high": 3638.81,
+            "low": 3606.47,
+            "close": 3622.14,
+            "volume": 41306779500,
+        }
+        for day in days
+    ]
+
+
+def make_index_daily() -> Any:
+    return live.make_index_daily_source(
+        clock=time.monotonic,
+        now=lambda: QUIET_NIGHT,
+        sleeper=lambda _s: None,
+    )
+
+
+def test_index_daily_live_success_converts_volume_to_lots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """活取成功：原始点位原样，volume 股→手与参考表同口径，amount 如实 None 不编 0。"""
+    monkeypatch.setattr(
+        akshare_fetch,
+        "index_daily_frame",
+        lambda *_a, **_k: sina_index_rows(date(2026, 11, 10), date(2026, 11, 11)),
+    )
+    drafts = make_index_daily()("000001.SH", DSTART, DEND)
+    assert [draft.trade_date for draft in drafts] == [date(2026, 11, 10), date(2026, 11, 11)]
+    assert drafts[-1].close == 3622.14
+    assert drafts[-1].volume == 413067795.0  # 手，不是源给的股
+    assert drafts[-1].amount is None
+
+
+def test_index_daily_stale_frame_counts_as_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    """陈旧帧防护：末根停在上月（窗口内筛不空）也当回空，调用方退回参考表。"""
+    monkeypatch.setattr(
+        akshare_fetch,
+        "index_daily_frame",
+        lambda *_a, **_k: sina_index_rows(date(2026, 10, 9), date(2026, 10, 10)),
+    )
+    assert make_index_daily()("000001.SH", date(2026, 9, 1), DEND) == []
+
+
+def test_index_daily_holiday_gap_is_not_stale(monkeypatch: pytest.MonkeyPatch) -> None:
+    """春节连周末末根停在节前约 11 天是正常形状，不许误判成陈旧帧。"""
+    monkeypatch.setattr(
+        akshare_fetch,
+        "index_daily_frame",
+        lambda *_a, **_k: sina_index_rows(date(2026, 10, 31)),
+    )
+    drafts = make_index_daily()("000001.SH", date(2026, 10, 1), DEND)
+    assert [draft.trade_date for draft in drafts] == [date(2026, 10, 31)]
+
+
+def test_index_daily_source_failure_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    """源抛错/回空都收敛成空：指数没有第二源，兜底是调用方的参考表。"""
+
+    def boom(*_a: object, **_k: object) -> list[dict[str, Any]]:
+        raise ConnectionError("sina 不理人")
+
+    monkeypatch.setattr(akshare_fetch, "index_daily_frame", boom)
+    assert make_index_daily()("399006.SZ", DSTART, DEND) == []
+    monkeypatch.setattr(akshare_fetch, "index_daily_frame", lambda *_a, **_k: [])
+    assert make_index_daily()("399006.SZ", DSTART, DEND) == []
+
+
+def test_index_daily_cache_hits_within_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
+    """护栏与个股日K同一套：TTL 内第二次不发源请求（源一次回全史，尤其要省）。"""
+    calls = 0
+
+    def frame(*_a: object, **_k: object) -> list[dict[str, Any]]:
+        nonlocal calls
+        calls += 1
+        return sina_index_rows(date(2026, 11, 11))
+
+    monkeypatch.setattr(akshare_fetch, "index_daily_frame", frame)
+    source = make_index_daily()
+    assert source("000001.SH", DSTART, DEND)
+    assert source("000001.SH", DSTART, DEND)
+    assert calls == 1

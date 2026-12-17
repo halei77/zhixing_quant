@@ -28,12 +28,14 @@ from pydantic import ValidationError
 
 from tests.fakes import bar, snapshot_root
 from zhixing_quant import config
-from zhixing_quant.domain.bar import Bar
+from zhixing_quant.domain.bar import Bar, BarDraft
 from zhixing_quant.domain.calendar import TradingCalendar
 from zhixing_quant.domain.security import Listing
 from zhixing_quant.site import api, templates, tokens
 from zhixing_quant.site.templates import Config, Selection, Template
+from zhixing_quant.sources.relay.tables import IndexDailyRow
 from zhixing_quant.storage import layout
+from zhixing_quant.storage.tables import write_table
 from zhixing_quant.storage.write import store_bars
 
 D1, D2, D3 = date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)
@@ -382,7 +384,7 @@ def test_kline_carries_the_panel_quote_computed_on_the_server(
 
 
 def test_kline_serves_indexes_from_the_reference_table(client: TestClient) -> None:
-    """指数 K线出自参考表 index_daily；未知指数是 404 不是空表。"""
+    """没给指数活取源时指数 K线出自参考表 index_daily；未知指数回空表不是 404。"""
     body = client.get("/api/kline", params={"code": "000001.SH", "kind": "index"}).json()
     assert body["kind"] == "index"
     assert isinstance(body["bars"], list)
@@ -425,6 +427,74 @@ def test_kline_live_empty_falls_back_to_disk(trace: Path, root: Path) -> None:
     )
     body = TestClient(app).get("/api/kline", params={"code": "600519", "days": 5}).json()
     assert body["bars"][-1]["close"] == 99.5
+
+
+def _seed_index_reference(root: Path, *, close: float) -> None:
+    """参考表里种一根今天的上证指数，活取/兜底两条路靠收盘价分得清。"""
+    today = date.today()
+    write_table(
+        [
+            IndexDailyRow(
+                "rds", "000001.SH", today, close - 5.0, close + 5.0, close - 10.0, close, 1.0, 2.0
+            )
+        ],
+        table="index_daily",
+        root=root,
+    )
+
+
+def test_kline_prefers_the_live_index_source(trace: Path, root: Path) -> None:
+    """指数页改活取：给了活取源就出活取的数，参考表停更不再拖住指数页。"""
+    _seed_index_reference(root, close=111.0)
+
+    def fake_index_source(code: str, start: date, end: date) -> list[BarDraft]:  # noqa: ARG001
+        today = date.today()
+        return [
+            BarDraft(
+                source="akshare_index_daily",
+                symbol=code,
+                trade_date=today,
+                open=3608.43,
+                high=3638.81,
+                low=3606.47,
+                close=3622.14,
+                volume=413067795.0,
+                amount=None,
+            )
+        ]
+
+    app = api.create_app(
+        listings=BOOK,
+        cfg=CFG,
+        calendar=CALENDAR,
+        recent=api.Recent(trace),
+        index_daily_source=fake_index_source,
+    )
+    body = (
+        TestClient(app)
+        .get("/api/kline", params={"code": "000001.SH", "kind": "index", "days": 5})
+        .json()
+    )
+    assert body["bars"][-1]["close"] == 3622.14
+    assert body["bars"][-1]["amount"] is None  # 源不给成交额，如实缺，不编 0
+
+
+def test_kline_index_live_empty_falls_back_to_reference_table(trace: Path, root: Path) -> None:
+    """指数活取回空（源抖动/陈旧帧被判空）不许开天窗：退回参考表 index_daily。"""
+    _seed_index_reference(root, close=111.0)
+    app = api.create_app(
+        listings=BOOK,
+        cfg=CFG,
+        calendar=CALENDAR,
+        recent=api.Recent(trace),
+        index_daily_source=lambda *_a: [],
+    )
+    body = (
+        TestClient(app)
+        .get("/api/kline", params={"code": "000001.SH", "kind": "index", "days": 5})
+        .json()
+    )
+    assert body["bars"][-1]["close"] == 111.0
 
 
 def test_the_search_limit_is_clamped_at_both_ends(client: TestClient) -> None:

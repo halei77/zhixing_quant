@@ -185,6 +185,7 @@ def create_app(
     static_dir: Path = STATIC_DIR,
     minute_source: prompt.MinuteSource | None = None,
     daily_source: prompt.DailySource | None = None,
+    index_daily_source: prompt.IndexDailySource | None = None,
 ) -> FastAPI:
     """装配应用。依赖全部从参数进来（与 ADR-0010 决定 1 同一手法），只有 `main` 从盘上取。
 
@@ -195,7 +196,8 @@ def create_app(
     `minute_source`（ADR-0026）是分钟K活取能力：生产由 `main()` 装配，测试注入假件；
     没给就是过渡态——分钟段读盘（盘上已无）出交代，行为与 ADR-0025 落地日一致。
     `daily_source`（2026-11-11）是日K活取能力，只喂 K线查询：没给就是改版前的
-    纯读盘行为，测试与离线场合照旧。
+    纯读盘行为，测试与离线场合照旧。`index_daily_source` 是指数页的同一件事：
+    没给就只读参考表 `index_daily`。
     """
     book = search.Index(listings)
     names = {listing.code: listing.name for listing in listings}
@@ -307,10 +309,11 @@ def create_app(
         kind: str = Query("stock", pattern="^(stock|index)$"),
         days: int = Query(120, ge=5, le=500),
     ) -> Any:
-        """K线查询（不复权；指数走参考表）。数据的口径与形状由 `prompt.read_kline` 定。
+        """K线查询（不复权）。数据的口径与形状由 `prompt.read_kline` 定。
 
-        个股给了 `daily_source` 就活取优先（装配在 `main`，与 `minute_source` 同一条
-        注入纪律）；没给或活取回空，`read_kline` 退回读干净区日线。
+        个股给了 `daily_source`、指数给了 `index_daily_source` 就活取优先（装配在
+        `main`，与 `minute_source` 同一条注入纪律）；没给或活取回空，`read_kline`
+        退回读干净区日线 / 参考表 `index_daily`。
         """
         if kind == "stock":
             code = _known(code, names)
@@ -318,7 +321,11 @@ def create_app(
         # 展示仍是请求的 days 根，chan 的下标在纯层换算到展示坐标。一次取数
         # 两处用，不为指标再打一遍活取源。
         wide = prompt.read_kline(
-            code, days=max(days, CHAN_BASIS_BARS), kind=kind, daily_source=daily_source
+            code,
+            days=max(days, CHAN_BASIS_BARS),
+            kind=kind,
+            daily_source=daily_source,
+            index_daily_source=index_daily_source,
         )
         bars = wide[-days:]
         return {
@@ -403,6 +410,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         static_dir=served,
         minute_source=live.make_minute_source(),
         daily_source=live.make_daily_source(),
+        index_daily_source=live.make_index_daily_source(),
     )
     host = os.environ.get("ZX_SITE_HOST", "127.0.0.1")
     port = int(os.environ.get("ZX_SITE_PORT", "8000"))
