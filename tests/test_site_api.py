@@ -1081,3 +1081,105 @@ def test_kline_carries_chan_indicator(client: TestClient, root: Path) -> None:
     assert body["chan"]["level"] == "笔级别"
     assert len(body["chan"]["macd"]) == len(body["bars"])
     assert body["chan"]["basis_bars"] >= len(body["bars"])
+
+
+def _minute_bars(count: int) -> list[Bar]:
+    """造 count 根 5 分钟K线（价格走锯齿，缠论能画出笔）：末根时刻钉死可断言。"""
+    base = datetime(2026, 12, 16, 15, 0)
+    bars = []
+    for i in range(count):
+        ts = base - timedelta(minutes=5 * (count - 1 - i))
+        close = 100.0 + (10.0 if (i // 20) % 2 else -10.0) + (i % 20) * 0.1
+        bars.append(
+            Bar(
+                source="akshare_minute_5",
+                symbol="600519",
+                trade_date=ts.date(),
+                ts=ts,
+                open=close,
+                high=close * 1.01,
+                low=close * 0.99,
+                close=close,
+                volume=1000.0,
+                amount=100000.0,
+            )
+        )
+    return bars
+
+
+def test_kline_minute_period_shows_240_and_maps_chan(trace: Path) -> None:
+    """周期切换：5 分钟展示最近 240 根、date 带时分，缠论用全窗口算且下标对齐展示。"""
+    seen: dict[str, object] = {}
+
+    def fake_minute(code: str, dataset: str, start: date, end: date) -> list[Bar]:  # noqa: ARG001
+        seen["dataset"] = dataset
+        return _minute_bars(600)
+
+    app = api.create_app(
+        listings=BOOK,
+        cfg=CFG,
+        calendar=CALENDAR,
+        recent=api.Recent(trace),
+        minute_source=fake_minute,
+    )
+    body = TestClient(app).get("/api/kline", params={"code": "600519", "period": "minute_5"}).json()
+    assert seen["dataset"] == "minute_5"
+    assert body["period"] == "minute_5"
+    assert len(body["bars"]) == 240
+    assert body["bars"][-1]["date"] == "2026-12-16 15:00"
+    assert body["chan"]["basis_bars"] == 600
+    assert len(body["chan"]["macd"]) == 240
+    for signal in body["chan"]["signals"]:
+        assert 0 <= signal["index"] < 240
+
+
+def test_kline_minute_period_for_index(trace: Path) -> None:
+    """指数分钟线走指数分钟源（带后缀代码），不串个股代码空间。"""
+    seen: dict[str, object] = {}
+
+    def fake_index_minute(code: str, dataset: str, start: date, end: date) -> list[BarDraft]:  # noqa: ARG001
+        seen["code"] = code
+        return [
+            BarDraft(
+                source="akshare_minute_30",
+                symbol=code,
+                trade_date=bar.trade_date,
+                ts=bar.ts,
+                open=bar.open,
+                high=bar.high,
+                low=bar.low,
+                close=bar.close,
+                volume=bar.volume,
+                amount=bar.amount,
+            )
+            for bar in _minute_bars(300)
+        ]
+
+    app = api.create_app(
+        listings=BOOK,
+        cfg=CFG,
+        calendar=CALENDAR,
+        recent=api.Recent(trace),
+        index_minute_source=fake_index_minute,
+    )
+    body = (
+        TestClient(app)
+        .get(
+            "/api/kline",
+            params={"code": "000001.SH", "kind": "index", "period": "minute_30"},
+        )
+        .json()
+    )
+    assert seen["code"] == "000001.SH"
+    assert len(body["bars"]) == 240
+    assert body["chan"]["basis_bars"] == 300
+
+
+def test_kline_rejects_unknown_period_and_empty_minute_is_empty_table(
+    client: TestClient,
+) -> None:
+    """period 只认四档（422 不猜）；分钟源没装配时出空表，不拿日线冒充分钟线。"""
+    bad = client.get("/api/kline", params={"code": "600519", "period": "minute_15"})
+    assert bad.status_code == 422
+    body = client.get("/api/kline", params={"code": "600519", "period": "minute_5"}).json()
+    assert body["bars"] == [] and body["quote"] is None

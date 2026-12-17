@@ -61,6 +61,22 @@ const quote = ref<Quote | null>(null)
 // 缠论（笔级别）：服务端算好随 K线回传；开关只管画不画，不重新请求。
 const chan = ref<Chan | null>(null)
 const showChan = ref(true)
+// 详情页 K线周期：四周期统一展示最近 240 根，缠论各周期独立算（服务端）。
+const PERIODS: { key: string; label: string }[] = [
+  { key: 'daily', label: '日K' },
+  { key: 'minute_60', label: '60分' },
+  { key: 'minute_30', label: '30分' },
+  { key: 'minute_5', label: '5分' },
+]
+const period = ref('daily')
+const periodLabel = computed(
+  () => PERIODS.find((p) => p.key === period.value)?.label ?? period.value,
+)
+function switchPeriod(key: string) {
+  if (period.value === key) return
+  period.value = key
+  void loadQuote()
+}
 
 const templates = ref<Template[]>([])
 const templateName = ref('')
@@ -216,13 +232,17 @@ async function loadQuote() {
   if (!target) return
   say('加载行情…')
   try {
-    const body = await api.kline(target.code, target.kind, 120)
+    const body = await api.kline(target.code, target.kind, period.value)
     bars.value = body.bars
     quote.value = body.quote
     chan.value = body.chan
     connected.value = true
     if (body.bars.length === 0) {
-      say(`${target.name} 在盘上还没有日线数据——它在回填队列里，晚些再看`)
+      say(
+        period.value === 'daily'
+          ? `${target.name} 在盘上还没有日线数据——它在回填队列里，晚些再看`
+          : `${target.name} 的${periodLabel.value}分钟线这次没取到——源抖动或该票无分钟数据，稍后再试`,
+      )
     } else {
       say('')
     }
@@ -486,10 +506,31 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <div v-if="bars.length" class="mt-3">
+          <div class="mt-3 flex items-center gap-1.5" role="tablist" aria-label="K线周期">
+            <button
+              v-for="p in PERIODS"
+              :key="p.key"
+              type="button"
+              role="tab"
+              :aria-selected="period === p.key"
+              class="pill whitespace-nowrap"
+              :style="
+                period === p.key
+                  ? 'background: var(--zx-ink); color: var(--zx-ink-contrast); border-color: transparent'
+                  : ''
+              "
+              @click="switchPeriod(p.key)"
+            >
+              {{ p.label }}
+            </button>
+          </div>
+
+          <div v-if="bars.length" class="mt-2">
             <div v-if="chan" class="flex items-center justify-between pb-1">
               <p class="text-[13px]" style="color: var(--zx-text-2)">
-                缠论（{{ chan.level }} · 基于近 {{ chan.basis_bars }} 根日K）
+                缠论（{{ periodLabel }}{{ chan.level }} · 基于近 {{ chan.basis_bars }} 根{{
+                  periodLabel
+                }} · 展示 {{ bars.length }} 根）
               </p>
               <button
                 type="button"

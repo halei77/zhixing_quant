@@ -120,10 +120,10 @@ export const api = {
   search: (q: string, limit = 20) =>
     call<{ hits: Hit[] }>('GET', `/api/search?q=${encodeURIComponent(q)}&limit=${limit}`),
   templates: () => call<{ templates: Template[] }>('GET', '/api/templates'),
-  kline: (code: string, kind: string, days = 120) =>
-    call<{ bars: Bar[]; quote: Quote | null; chan: Chan | null }>(
+  kline: (code: string, kind: string, period = 'daily', days = 240) =>
+    call<{ bars: Bar[]; quote: Quote | null; chan: Chan | null; period: string }>(
       'GET',
-      `/api/kline?code=${encodeURIComponent(code)}&kind=${kind}&days=${days}`,
+      `/api/kline?code=${encodeURIComponent(code)}&kind=${kind}&days=${days}&period=${period}`,
     ),
   prompt: (body: unknown) => call<PromptResult>('POST', '/api/prompt', body),
   recent: () => call<{ entries: Entry[] }>('GET', '/api/recent'),

@@ -40,8 +40,12 @@ from zhixing_quant.sources.akshare.master import read_master
 
 #: 06 §四 那句"上限 10 只"里的 10。它是产品口径，不是"这一页显示几条"，所以不从请求里来。
 RECENT_CAP = 10
-#: 缠论（笔级别）计算窗口：展示 120 根、计算 500 根，早期结构才不缺前文。
-CHAN_BASIS_BARS = 500
+#: 缠论（笔级别）计算窗口（根）：展示统一 240 根（用户 2026-12-17 定），计算窗口
+#: 按周期放大，早期结构才不缺前文。分钟源固定回最近约 1970 根（60 分实测约
+#: 1068 根），窗口给到源的深度上限，实际根数以源为准、如实进 `basis_bars`。
+CHAN_BASIS_BARS = {"daily": 800, "minute_60": 1500, "minute_30": 1800, "minute_5": 2000}
+#: 详情页展示根数：四个周期统一 240 根。
+DISPLAY_BARS = 240
 #: 搜索一次回几条（下拉框容量），以及它的天花板——字典只有四千多只，而这是公网。
 SEARCH_LIMIT = 20
 SEARCH_MAX = 50
@@ -186,6 +190,7 @@ def create_app(
     minute_source: prompt.MinuteSource | None = None,
     daily_source: prompt.DailySource | None = None,
     index_daily_source: prompt.IndexDailySource | None = None,
+    index_minute_source: prompt.IndexMinuteSource | None = None,
 ) -> FastAPI:
     """装配应用。依赖全部从参数进来（与 ADR-0010 决定 1 同一手法），只有 `main` 从盘上取。
 
@@ -197,7 +202,8 @@ def create_app(
     没给就是过渡态——分钟段读盘（盘上已无）出交代，行为与 ADR-0025 落地日一致。
     `daily_source`（2026-11-11）是日K活取能力，只喂 K线查询：没给就是改版前的
     纯读盘行为，测试与离线场合照旧。`index_daily_source` 是指数页的同一件事：
-    没给就只读参考表 `index_daily`。
+    没给就只读参考表 `index_daily`。`index_minute_source` 喂详情页指数分钟周期：
+    没给则指数分钟页出空表，不拿日线冒充。
     """
     book = search.Index(listings)
     names = {listing.code: listing.name for listing in listings}
@@ -307,30 +313,36 @@ def create_app(
     def api_kline(
         code: str,
         kind: str = Query("stock", pattern="^(stock|index)$"),
-        days: int = Query(120, ge=5, le=500),
+        days: int = Query(DISPLAY_BARS, ge=5, le=500),
+        period: str = Query("daily", pattern="^(daily|minute_60|minute_30|minute_5)$"),
     ) -> Any:
         """K线查询（不复权）。数据的口径与形状由 `prompt.read_kline` 定。
 
         个股给了 `daily_source`、指数给了 `index_daily_source` 就活取优先（装配在
         `main`，与 `minute_source` 同一条注入纪律）；没给或活取回空，`read_kline`
-        退回读干净区日线 / 参考表 `index_daily`。
+        退回读干净区日线 / 参考表 `index_daily`。`period` 是详情页周期切换
+        （日K/60分/30分/5分），每个周期独立算缠论；`days` 是展示根数（默认 240）。
         """
         if kind == "stock":
             code = _known(code, names)
-        # 缠论结构要够长的历史才完整（中枢/背驰都看前文）：计算窗口取 500 根，
-        # 展示仍是请求的 days 根，chan 的下标在纯层换算到展示坐标。一次取数
-        # 两处用，不为指标再打一遍活取源。
+        # 缠论结构要够长的历史才完整（中枢/背驰都看前文）：计算窗口按周期取
+        # CHAN_BASIS_BARS 根，展示仍是请求的 days 根，chan 的下标在纯层换算到
+        # 展示坐标。一次取数两处用，不为指标再打一遍活取源。
         wide = prompt.read_kline(
             code,
-            days=max(days, CHAN_BASIS_BARS),
+            days=max(days, CHAN_BASIS_BARS[period]),
             kind=kind,
+            period=period,
             daily_source=daily_source,
             index_daily_source=index_daily_source,
+            minute_source=minute_source,
+            index_minute_source=index_minute_source,
         )
         bars = wide[-days:]
         return {
             "kind": kind,
             "code": code,
+            "period": period,
             "bars": bars,
             # 面板那一行的展示值（含涨跌幅）在纯层算好，壳只搬不改（ADR-0013 决定 5）。
             "quote": prompt.quote_of(bars),
@@ -411,6 +423,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         minute_source=live.make_minute_source(),
         daily_source=live.make_daily_source(),
         index_daily_source=live.make_index_daily_source(),
+        index_minute_source=live.make_index_minute_source(),
     )
     host = os.environ.get("ZX_SITE_HOST", "127.0.0.1")
     port = int(os.environ.get("ZX_SITE_PORT", "8000"))

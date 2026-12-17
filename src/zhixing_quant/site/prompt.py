@@ -53,6 +53,13 @@ DailySource = Callable[[str, date, date], Sequence[Bar]]
 #: `DailySource` 同一条；没给（None）或活取回空时退回参考表（见 `read_kline`）。
 IndexDailySource = Callable[[str, date, date], Sequence[BarDraft]]
 
+#: 指数分钟K活取源（详情页周期切换）：`(带后缀指数代码, dataset, start, end) → BarDraft
+#: 升序`。与个股分钟源同形（dataset 形如 `minute_5`），但交 Draft 不交 Bar：指数代码
+#: 带后缀、进不了干净区契约的 6 位规范形，查看面不落盘，Draft 够用。`volume` 已由
+#: 活取层换成手，与指数日线同口径。没给（None）或活取回空时指数分钟页出空表交代，
+#: 不退回日线冒充分钟线。
+IndexMinuteSource = Callable[[str, str, date, date], Sequence[BarDraft]]
+
 #: 大盘基准：模板里的 `index_daily` 段读**这只**指数，不是当前个股。个股代码与指数代码的
 #: 六位空间重叠（000001 既是平安银行也是上证指数），不换 symbol 就会把个股名字下不存在的
 #: 指数行全读成空。钉死上证指数——民间"大盘"的默认所指，`search.INDEXES` 名册首行同一口径；
@@ -124,14 +131,35 @@ def _kline_row(
     }
 
 
+def _minute_row(bar: Bar | BarDraft) -> dict[str, object] | None:
+    """分钟线一行：`date` 带时分（`2026-12-17 10:30`），前端横轴与信号标注都靠它。
+
+    缺 `ts` 的行丢掉——没有时刻的分钟K线排不进序列，硬排等于编顺序。
+    """
+    if bar.ts is None:
+        return None
+    return {
+        "date": bar.ts.strftime("%Y-%m-%d %H:%M"),
+        "open": bar.open,
+        "high": bar.high,
+        "low": bar.low,
+        "close": bar.close,
+        "volume": bar.volume,
+        "amount": bar.amount,
+    }
+
+
 def read_kline(
     code: str,
     *,
     days: int,
     kind: str = "stock",
+    period: str = "daily",
     root: Path | None = None,
     daily_source: DailySource | None = None,
     index_daily_source: IndexDailySource | None = None,
+    minute_source: MinuteSource | None = None,
+    index_minute_source: IndexMinuteSource | None = None,
 ) -> list[dict[str, object]]:
     """K线查询（站点 2026-09-22 用户要求"能查个股与指数"）。**不复权口径**——查行情的
     人要看的是当日真实价，与提示词模板的后复权口径（ADR-0011 决定 3）是两个用途两个口径。
@@ -146,8 +174,32 @@ def read_kline(
     指数没有那条兜底），活取回空才退回参考表 `index_daily`（ADR-0015）——参考表
     停更时指数页不该跟着停在旧日期，活取抖动时也不该开天窗。
     返回按日期升序的 dict 序列，直接是 /api/kline 的 payload 形状。
+
+    `period` 是详情页周期切换（daily / minute_60 / minute_30 / minute_5）：`days`
+    此时读作**要几根**（缠论计算窗口由调用方按周期给，展示截取也在调用方）。
+    分钟线只走活取（个股 `minute_source`、指数 `index_minute_source`），盘上没有
+    分钟数据可兜底（ADR-0025），源没给或回空就出空表——不拿日线冒充分钟线。
+    分钟价是原始价，与日K查看面同口径（提示词模板的后复权是另一条路）。
     """
     end = date.today()
+    if period != "daily":
+        # 分钟源固定回最近约 1970 根（60 分实测约 1068 根），窗口给足 6 年日历天
+        # 把整帧都收进来，根数截取在下面按 days 做；窗口只是筛选器，不决定深度。
+        start = end - timedelta(days=365 * 6)
+        if kind == "index":
+            drafts: Sequence[Bar | BarDraft] = (
+                index_minute_source(code, period, start, end)
+                if index_minute_source is not None
+                else []
+            )
+        else:
+            drafts = minute_source(code, period, start, end) if minute_source is not None else []
+        minute_rows = [
+            row
+            for bar in sorted(drafts, key=lambda b: (b.ts is None, b.ts))
+            if (row := _minute_row(bar)) is not None
+        ]
+        return minute_rows[-days:]
     start = end - timedelta(days=days * 2 + 10)  # 日历天多留一倍：节假日吃掉近一半
     if kind == "index":
         if index_daily_source is not None:

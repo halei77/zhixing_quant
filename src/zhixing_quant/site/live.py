@@ -42,10 +42,16 @@ from datetime import time as time_of
 from typing import Protocol
 
 from zhixing_quant.domain.bar import Bar, BarDraft, not_finite, ohlc_violations
-from zhixing_quant.site.prompt import DailySource, IndexDailySource, MinuteSource
+from zhixing_quant.site.prompt import (
+    DailySource,
+    IndexDailySource,
+    IndexMinuteSource,
+    MinuteSource,
+)
 from zhixing_quant.sources.akshare import fetch as akshare_fetch
 from zhixing_quant.sources.akshare.daily import daily_drafts as akshare_daily_drafts
 from zhixing_quant.sources.akshare.daily import index_daily_drafts as akshare_index_drafts
+from zhixing_quant.sources.akshare.minute import minute_drafts as akshare_minute_drafts
 from zhixing_quant.sources.jobs.minute import NGW_PERIOD, VIA_NGW, Grabbed, drafts_for
 from zhixing_quant.sources.ngw import client as ngw_client
 from zhixing_quant.sources.ngw import daily as ngw_daily
@@ -452,3 +458,115 @@ def make_index_daily_source(
         return drafts
 
     return _guarded_daily(_grab, clock=clock, now=now, sleeper=sleeper, rate_per_min=rate_per_min)
+
+
+def make_index_minute_source(
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    now: Callable[[], datetime] = datetime.now,
+    sleeper: Callable[[float], None] = time.sleep,
+    rate_per_min: float = RATE_PER_MIN,
+) -> IndexMinuteSource:
+    """造指数分钟K活取源：详情页周期切换的指数侧，护栏与个股分钟源同一套常量。
+
+    sina 指数分钟（`stock_zh_a_minute` 带 `sh000001` 形 symbol）单源——ngw 的
+    innercode 是个股代码空间，指数没有第二源，失败回空、页面出交代。交 BarDraft：
+    指数代码带后缀进不了干净区契约，查看面不落盘。`volume` 源给股、这里换成手，
+    与指数日线同口径，免得同一页两个周期量纲差 100 倍。脏行（缺时刻/价格非正/
+    OHLC 乱序）丢掉，不让一根坏K线拖垮整页缠论。
+    """
+    _arm_socket_timeout()
+    bucket = _Bucket(rate_per_min, clock=clock, sleeper=sleeper)
+    slots = threading.BoundedSemaphore(MAX_CONCURRENCY)
+    guard = threading.Lock()
+    cache: OrderedDict[tuple[str, str], tuple[float, tuple[BarDraft, ...]]] = OrderedDict()
+    inflight: dict[tuple[str, str], threading.Event] = {}
+
+    def _ttl() -> float:
+        return CACHE_TTL_TRADING if _trading_now(now()) else CACHE_TTL_QUIET
+
+    def _fresh(key: tuple[str, str]) -> tuple[BarDraft, ...] | None:
+        with guard:
+            hit = cache.get(key)
+            if hit is None:
+                return None
+            if clock() - hit[0] > _ttl():
+                cache.pop(key, None)
+                return None
+            cache.move_to_end(key)
+            return hit[1]
+
+    def _grab(code: str, period: str) -> tuple[BarDraft, ...]:
+        try:
+            rows = akshare_fetch.index_minute_frame(code, period)
+        except Exception:
+            return ()
+        sound: list[BarDraft] = []
+        for draft in akshare_minute_drafts(rows, symbol=code, period=period):
+            prices = (draft.open, draft.high, draft.low, draft.close)
+            if draft.ts is None or draft.volume is None or draft.amount is None:
+                continue
+            if any(price is None or price <= 0 for price in prices):
+                continue
+            open_, high, low, close = (float(price) for price in prices if price is not None)
+            if not_finite(open_, high, low, close, draft.volume, draft.amount):
+                continue
+            if draft.volume < 0 or draft.amount < 0 or ohlc_violations(open_, high, low, close):
+                continue
+            sound.append(
+                BarDraft(
+                    source=draft.source,
+                    symbol=draft.symbol,
+                    trade_date=draft.trade_date,
+                    ts=draft.ts,
+                    open=open_,
+                    high=high,
+                    low=low,
+                    close=close,
+                    volume=draft.volume / 100.0,  # 股 → 手，与指数日线同口径
+                    amount=draft.amount,
+                )
+            )
+        return tuple(sorted(sound, key=lambda draft: draft.ts or datetime.min))
+
+    def fetch_index_minute(code: str, dataset: str, start: date, end: date) -> list[BarDraft]:
+        """`IndexMinuteSource` 契约。一切失败收敛成空，页面出交代、不 500。"""
+        period = _period_of(dataset)
+        key = (code, period)
+        if not bucket.take(QUEUE_BUDGET):
+            return []
+        fresh = _fresh(key)
+        if fresh is not None:
+            return [d for d in fresh if d.trade_date is not None and start <= d.trade_date <= end]
+        leader = False
+        with guard:
+            blocker = inflight.get(key)
+            if blocker is None:
+                inflight[key] = threading.Event()
+                leader = True
+        if not leader:
+            assert blocker is not None  # 同一把锁下取的 blocker
+            if not blocker.wait(QUEUE_BUDGET):
+                return []
+            fresh = _fresh(key)
+            if fresh is None:
+                return []
+            return [d for d in fresh if d.trade_date is not None and start <= d.trade_date <= end]
+        try:
+            with slots:
+                drafts = _grab(code, period)
+        except Exception:
+            return []
+        finally:
+            with guard:
+                done = inflight.pop(key, None)
+            if done is not None:
+                done.set()
+        with guard:
+            cache[key] = (clock(), drafts)
+            cache.move_to_end(key)
+            while len(cache) > CACHE_FRAMES:
+                cache.popitem(last=False)
+        return [d for d in drafts if d.trade_date is not None and start <= d.trade_date <= end]
+
+    return fetch_index_minute

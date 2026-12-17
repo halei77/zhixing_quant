@@ -167,8 +167,11 @@ function draw() {
   }
 
   ctx.fillStyle = t.label
-  const last = view[view.length - 1].date
-  const first = view[0].date
+  // 横轴区间：日K 是日期、分钟线带时分（`2026-12-17 10:30`）——分钟线只标
+  // 月-日 时:分，年份在 240 根窗口里是冗余，标全了移动端挤不下。
+  const axis = (stamp: string) => (stamp.includes(' ') ? stamp.slice(5) : stamp)
+  const last = axis(view[view.length - 1].date)
+  const first = axis(view[0].date)
   ctx.fillText(`${first} → ${last}`, pad.left, height - pad.bottom + 20)
 }
 

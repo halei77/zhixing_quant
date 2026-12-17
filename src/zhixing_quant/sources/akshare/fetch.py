@@ -152,6 +152,20 @@ def minute_frame(code: str, period: str = "5", *, call: AkCall | None = None) ->
     return _rows("stock_zh_a_minute", call, symbol=sina_symbol(code), period=period, adjust="")
 
 
+def index_minute_frame(code: str, period: str = "5", *, call: AkCall | None = None) -> Rows:
+    """一帧指数分钟K线：同一个 sina 接口，symbol 换成带市场前缀的指数形（`sh000001`）。
+
+    指数代码必须带 `.SH`/`.SZ` 后缀（`index_sina_symbol` 判）：无后缀的 6 位数走
+    个股代码空间，`000001` 拿回的是平安银行而不是上证指数——串票比空表危险得多。
+    2026-12-17 实测：上证/创业板/科创50/沪深300 的 5 分钟均回 1970 根、末根
+    2026-12-16 15:00，点位与指数日线末根对得上。`volume` 单位股（量纲换算在调用方）。
+    """
+    layout.minute_dataset(period)  # 周期校验与个股分钟同一条
+    return _rows(
+        "stock_zh_a_minute", call, symbol=index_sina_symbol(code), period=period, adjust=""
+    )
+
+
 def fetch_calendar(*, call: AkCall | None = None) -> Rows:
     """交易日历全量。没有窗口参数：源本身就是"从开市到今天"的一张表。"""
     return _rows("tool_trade_date_hist_sina", call)
