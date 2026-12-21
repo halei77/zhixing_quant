@@ -1,0 +1,391 @@
+{
+ "note": "2026-12-19 同花顺探针真实响应（脱敏：无 key、无预签名 URL）；期望解析在 test_golden.py 独立写死",
+ "snapshot_requested": [
+  "600519.SH",
+  "000001.SZ",
+  "300308.SZ",
+  "430047.BJ",
+  "513050.SH"
+ ],
+ "snapshot_data": {
+  "total": 3,
+  "item": [
+   {
+    "thscode": "600519.SH",
+    "ticker": "600519",
+    "volume": 3347004,
+    "turnover": 5044426000,
+    "last_price": 1516.44,
+    "price_change": 30.04,
+    "price_change_ratio_pct": 2.02099,
+    "open_price": 1490,
+    "high_price": 1522,
+    "low_price": 1486.6,
+    "prev_price": 1486.4
+   },
+   {
+    "thscode": "000001.SZ",
+    "ticker": "000001",
+    "volume": 144276740,
+    "turnover": 1694615000,
+    "last_price": 11.7,
+    "price_change": -0.08,
+    "price_change_ratio_pct": -0.679117,
+    "open_price": 11.75,
+    "high_price": 11.8,
+    "low_price": 11.7,
+    "prev_price": 11.78
+   },
+   {
+    "thscode": "300308.SZ",
+    "ticker": "300308",
+    "volume": 35828358,
+    "turnover": 16467075000,
+    "last_price": 452,
+    "price_change": -5.99,
+    "price_change_ratio_pct": -1.307889,
+    "open_price": 467.98,
+    "high_price": 471,
+    "low_price": 448.43,
+    "prev_price": 457.99
+   }
+  ]
+ },
+ "index_snapshot_data": {
+  "item": [
+   {
+    "thscode": "000001.SH",
+    "ticker": "1A0001",
+    "volume": 42300935000,
+    "turnover": 620427170000,
+    "last_price": 3619.74,
+    "price_change": 3.7,
+    "price_change_ratio_pct": 0.102322,
+    "open_price": 3625.95,
+    "high_price": 3641.24,
+    "low_price": 3603.73,
+    "prev_price": 3616.04
+   },
+   {
+    "thscode": "399006.SZ",
+    "ticker": "399006",
+    "volume": 15694979000,
+    "turnover": 335975850000,
+    "last_price": 2338.3893,
+    "price_change": -28.0821,
+    "price_change_ratio_pct": -1.186666,
+    "open_price": 2397.66,
+    "high_price": 2397.7596,
+    "low_price": 2330.0146,
+    "prev_price": 2366.4714
+   },
+   {
+    "thscode": "000300.SH",
+    "ticker": "1B0300",
+    "volume": 13970016000,
+    "turnover": 365652700000,
+    "last_price": 3990.7,
+    "price_change": -1.84,
+    "price_change_ratio_pct": -0.046086,
+    "open_price": 4008.44,
+    "high_price": 4018.04,
+    "low_price": 3974.1,
+    "prev_price": 3992.54
+   }
+  ]
+ },
+ "bj_snapshot_data": {
+  "timestamp": 1797665341000,
+  "total": 2,
+  "item": [
+   {
+    "thscode": "920002.BJ",
+    "ticker": "920002",
+    "volume": 1003122,
+    "turnover": 45420405,
+    "last_price": 44.18,
+    "price_change": -1.77,
+    "price_change_ratio_pct": -3.852013,
+    "open_price": 46.12,
+    "high_price": 46.69,
+    "low_price": 44.16,
+    "prev_price": 45.95
+   },
+   {
+    "thscode": "920118.BJ",
+    "ticker": "920118",
+    "volume": 169730,
+    "turnover": 2672623,
+    "last_price": 15.71,
+    "price_change": -0.16,
+    "price_change_ratio_pct": -1.008192,
+    "open_price": 15.89,
+    "high_price": 16.16,
+    "low_price": 15.55,
+    "prev_price": 15.87
+   }
+  ]
+ },
+ "valuation_data": {
+  "item": [
+   {
+    "thscode": "600519.SH",
+    "ticker": "600519",
+    "name": "XD贵州茅",
+    "pe_ttm": 23.072742,
+    "pe_mrq": 22.053856,
+    "pb_mrq": 6.989825,
+    "ps_ttm": 10.867574,
+    "pcf_ttm": 17.653161
+   },
+   {
+    "thscode": "000001.SZ",
+    "ticker": "000001",
+    "name": "平安银行",
+    "pe_ttm": 5.221924,
+    "pe_mrq": 4.345606,
+    "pb_mrq": 0.476293,
+    "ps_ttm": 1.695992,
+    "pcf_ttm": 0.430592
+   }
+  ]
+ },
+ "dump_rows": [
+  {
+   "thscode": "000001.SZ",
+   "date_ms": 1796572800000,
+   "open_price": 12.15,
+   "high_price": 12.22,
+   "low_price": 12.02,
+   "close_price": 12.18,
+   "volume": 123470601.0,
+   "turnover": 1495979122.99
+  },
+  {
+   "thscode": "000001.SZ",
+   "date_ms": 1796659200000,
+   "open_price": 12.16,
+   "high_price": 12.35,
+   "low_price": 12.08,
+   "close_price": 12.19,
+   "volume": 140808508.0,
+   "turnover": 1720923538.51
+  },
+  {
+   "thscode": "000001.SZ",
+   "date_ms": 1796745600000,
+   "open_price": 12.16,
+   "high_price": 12.2,
+   "low_price": 11.93,
+   "close_price": 12.08,
+   "volume": 131408651.0,
+   "turnover": 1585762109.31
+  },
+  {
+   "thscode": "000001.SZ",
+   "date_ms": 1796832000000,
+   "open_price": 12.05,
+   "high_price": 12.12,
+   "low_price": 11.99,
+   "close_price": 12.09,
+   "volume": 112680266.0,
+   "turnover": 1358006218.03
+  },
+  {
+   "thscode": "000001.SZ",
+   "date_ms": 1796918400000,
+   "open_price": 12.1,
+   "high_price": 12.13,
+   "low_price": 12.0,
+   "close_price": 12.1,
+   "volume": 175003913.0,
+   "turnover": 2112116385.0
+  },
+  {
+   "thscode": "000001.SZ",
+   "date_ms": 1797177600000,
+   "open_price": 12.06,
+   "high_price": 12.08,
+   "low_price": 11.86,
+   "close_price": 11.96,
+   "volume": 194606879.0,
+   "turnover": 2329700300.81
+  },
+  {
+   "thscode": "000001.SZ",
+   "date_ms": 1797264000000,
+   "open_price": 11.93,
+   "high_price": 12.01,
+   "low_price": 11.9,
+   "close_price": 11.91,
+   "volume": 97023200.0,
+   "turnover": 1158934628.95
+  },
+  {
+   "thscode": "000001.SZ",
+   "date_ms": 1797350400000,
+   "open_price": 11.88,
+   "high_price": 11.95,
+   "low_price": 11.85,
+   "close_price": 11.85,
+   "volume": 114326261.0,
+   "turnover": 1359371443.71
+  },
+  {
+   "thscode": "000001.SZ",
+   "date_ms": 1797436800000,
+   "open_price": 11.86,
+   "high_price": 11.86,
+   "low_price": 11.71,
+   "close_price": 11.78,
+   "volume": 138459954.0,
+   "turnover": 1629890869.39
+  },
+  {
+   "thscode": "000001.SZ",
+   "date_ms": 1797523200000,
+   "open_price": 11.75,
+   "high_price": 11.8,
+   "low_price": 11.7,
+   "close_price": 11.7,
+   "volume": 144276738.0,
+   "turnover": 1694614986.06
+  },
+  {
+   "thscode": "600519.SH",
+   "date_ms": 1796572800000,
+   "open_price": 1518.0,
+   "high_price": 1532.88,
+   "low_price": 1507.5,
+   "close_price": 1532.88,
+   "volume": 4323007.0,
+   "turnover": 6585975167.96
+  },
+  {
+   "thscode": "600519.SH",
+   "date_ms": 1796659200000,
+   "open_price": 1535.0,
+   "high_price": 1535.0,
+   "low_price": 1502.0,
+   "close_price": 1502.0,
+   "volume": 4033479.0,
+   "turnover": 6113999599.16
+  },
+  {
+   "thscode": "600519.SH",
+   "date_ms": 1796745600000,
+   "open_price": 1510.0,
+   "high_price": 1529.5,
+   "low_price": 1503.1,
+   "close_price": 1523.0,
+   "volume": 3139444.0,
+   "turnover": 4767744670.25
+  },
+  {
+   "thscode": "600519.SH",
+   "date_ms": 1796832000000,
+   "open_price": 1520.0,
+   "high_price": 1533.0,
+   "low_price": 1510.8,
+   "close_price": 1525.52,
+   "volume": 2897585.0,
+   "turnover": 4424914467.07
+  },
+  {
+   "thscode": "600519.SH",
+   "date_ms": 1796918400000,
+   "open_price": 1538.68,
+   "high_price": 1550.0,
+   "low_price": 1510.6,
+   "close_price": 1542.0,
+   "volume": 4968462.0,
+   "turnover": 7631113357.7
+  },
+  {
+   "thscode": "600519.SH",
+   "date_ms": 1797177600000,
+   "open_price": 1535.0,
+   "high_price": 1549.89,
+   "low_price": 1533.01,
+   "close_price": 1539.8,
+   "volume": 2760865.0,
+   "turnover": 4262662515.32
+  },
+  {
+   "thscode": "600519.SH",
+   "date_ms": 1797264000000,
+   "open_price": 1535.8,
+   "high_price": 1558.73,
+   "low_price": 1520.9,
+   "close_price": 1525.0,
+   "volume": 3688737.0,
+   "turnover": 5667197700.89
+  },
+  {
+   "thscode": "600519.SH",
+   "date_ms": 1797350400000,
+   "open_price": 1521.11,
+   "high_price": 1528.85,
+   "low_price": 1503.88,
+   "close_price": 1514.02,
+   "volume": 2820869.0,
+   "turnover": 4272482854.47
+  },
+  {
+   "thscode": "600519.SH",
+   "date_ms": 1797436800000,
+   "open_price": 1508.0,
+   "high_price": 1524.1,
+   "low_price": 1506.06,
+   "close_price": 1512.0,
+   "volume": 2390963.0,
+   "turnover": 3616596254.84
+  },
+  {
+   "thscode": "600519.SH",
+   "date_ms": 1797523200000,
+   "open_price": 1490.0,
+   "high_price": 1522.0,
+   "low_price": 1486.6,
+   "close_price": 1516.44,
+   "volume": 3347004.0,
+   "turnover": 5044425977.21
+  }
+ ],
+ "event_rows": [
+  {
+   "thscode": "600519.SH",
+   "ex_date_ms": 1797523200000,
+   "dividend_per_share": 25.6,
+   "per_share_bonus": 0.0,
+   "allotment_ratio": 0.0,
+   "allotment_price": 0.0
+  },
+  {
+   "thscode": "600519.SH",
+   "ex_date_ms": 1782403200000,
+   "dividend_per_share": 28.02423,
+   "per_share_bonus": 0.0,
+   "allotment_ratio": 0.0,
+   "allotment_price": 0.0
+  },
+  {
+   "thscode": "600519.SH",
+   "ex_date_ms": 1766073600000,
+   "dividend_per_share": 23.957,
+   "per_share_bonus": 0.0,
+   "allotment_ratio": 0.0,
+   "allotment_price": 0.0
+  }
+ ],
+ "calendar_range": [
+  "20251219",
+  "20261218",
+  242
+ ],
+ "historical_600519": {
+  "none_last_close": 1516.44,
+  "backward_last_close": 10481.968237968169,
+  "rows_10y": 2428
+ }
+}

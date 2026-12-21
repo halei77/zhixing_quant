@@ -1,12 +1,17 @@
 """分钟K活取源（ADR-0026）：站点生成之路对分钟段的实时抓取——sina 主、ngw 兜底。
 
 日K活取源（2026-11-11 用户指令）：`make_daily_source` 是同一层的第二个入口，只服务
-K线查询这个**查看面**（`prompt.read_kline`）——sina 日线主、ngw 日线兜底，护栏
-（缓存/令牌桶/并发闸/单飞）与分钟源同一套常量。模板生成的日线段不在此列：那条路
-仍读干净区（ADR-0026 的可复现纪律不放宽），本层也不因此获得碰盘的资格。
-指数日K活取源（`make_index_daily_source`）是第三个入口，同为查看面：sina 指数
-日线（`stock_zh_index_daily`）单源，护栏与个股日K共用同一套实现，活取回空由
-调用方退回参考表 `index_daily` 兜底。
+K线查询这个**查看面**（`prompt.read_kline`）——护栏（缓存/令牌桶/并发闸/单飞）
+与分钟源同一套常量。模板生成的日线段不在此列：那条路仍读干净区（ADR-0026 的
+可复现纪律不放宽），本层也不因此获得碰盘的资格。
+指数日K活取源（`make_index_daily_source`）是第三个入口，同为查看面，护栏与
+个股日K共用同一套实现，活取回空由调用方退回参考表 `index_daily` 兜底。
+
+优先级（ADR-0027 + 2026-12-21 用户指令"同花顺有的优先、没有的用其他源"）：
+个股日K 同花顺历史日K → sina → ngw；指数日K 同花顺 → sina → 参考表
+（中证指数同花顺缺席，业务错误/空帧自动落回 sina）。同花顺 client 由组合根
+注入（`default_hithink`，key 缺失时响一声并退回旧链路，不让站点 500）；
+不注入 = 不启用，测试因此永不真联网。分钟线同花顺没有，维持 sina/ngw。
 
 组合根装配（ADR-0012 决定 1）：`zx-site` 的 `main()` 里 `make_minute_source()` 造一个带
 缓存与限速的闭包，作为 `minute_source` 注入 `prompt.build`——`build` 层依旧不自己起 HTTP，
@@ -33,13 +38,14 @@ reports/source-probe/2026-09-25-site-live-minute-sources.md）：
 from __future__ import annotations
 
 import socket
+import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
 from datetime import time as time_of
-from typing import Protocol
+from typing import Any, Protocol
 
 from zhixing_quant.domain.bar import Bar, BarDraft, not_finite, ohlc_violations
 from zhixing_quant.site.prompt import (
@@ -52,6 +58,8 @@ from zhixing_quant.sources.akshare import fetch as akshare_fetch
 from zhixing_quant.sources.akshare.daily import daily_drafts as akshare_daily_drafts
 from zhixing_quant.sources.akshare.daily import index_daily_drafts as akshare_index_drafts
 from zhixing_quant.sources.akshare.minute import minute_drafts as akshare_minute_drafts
+from zhixing_quant.sources.hithink import daily as hithink_daily
+from zhixing_quant.sources.hithink.client import HithinkClient, HithinkUnavailable
 from zhixing_quant.sources.jobs.minute import NGW_PERIOD, VIA_NGW, Grabbed, drafts_for
 from zhixing_quant.sources.ngw import client as ngw_client
 from zhixing_quant.sources.ngw import daily as ngw_daily
@@ -79,6 +87,41 @@ QUEUE_BUDGET = 20.0
 #: 下限由最长假期定（春节连周末约 11 天，末根停在节前是正常形状）；上限由实测陈旧帧
 #: 定（"停在上月"约 30 天）。20 天在两者之间留足余量，又不让两周前的价冒充活取。
 INDEX_STALE_TOLERANCE_DAYS = 20
+
+
+class HithinkLike(Protocol):
+    """日K活取要的同花顺能力：一个历史日K方法。真 client 与测试替身按形状满足。"""
+
+    def historical(
+        self,
+        thscode: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        adjust: str = "none",
+        index: bool = False,
+    ) -> dict[str, Any]: ...
+
+
+def default_hithink() -> HithinkClient | None:
+    """组合根装配用：key 在就给真 client，缺失响一声退回旧链路（站点不 500）。
+
+    响的那一声进 stderr（systemd 日志）：key 缺失静默降级会让"同花顺优先"
+    悄悄变成"永远 sina"，与 ADR-0014"缺失要响"相悖；但查看面挂掉更坏，
+    所以响完退回，不抛。
+    """
+    try:
+        return HithinkClient()
+    except HithinkUnavailable as exc:
+        print(f"[hithink] {exc}；日K活取退回 sina/ngw 链路", file=sys.stderr)
+        return None
+
+
+def _hithink_rows(data: Mapping[str, object]) -> list[Mapping[str, object]]:
+    items = data.get("item")
+    if not isinstance(items, Sequence):
+        return []
+    return [row for row in items if isinstance(row, Mapping)]
 
 
 class NgwLike(Protocol):
@@ -345,13 +388,16 @@ def make_daily_source(
     now: Callable[[], datetime] = datetime.now,
     sleeper: Callable[[float], None] = time.sleep,
     ngw: NgwLike | None = None,
+    hithink: HithinkLike | None = None,
     rate_per_min: float = RATE_PER_MIN,
 ) -> DailySource:
     """造日K活取源：给 K线查询（查看面）用，装配与护栏与分钟源同一套。
 
-    sina 日线（akshare `stock_zh_a_daily`，窗口直达）主 → 异常/空帧降级 ngw 日线
-    （`type=5` 单页 ≤1400 根，窗口在这里筛）。交出的 Bar 是**原始价**——`read_kline`
-    本就是不复权口径，不需要组合根再换算。失败一律收敛成空：退回读盘兜底还是开
+    优先级（ADR-0027 修订）：同花顺历史日K（注入了才启用）→ sina 日线
+    （akshare `stock_zh_a_daily`，窗口直达）→ ngw 日线（`type=5` 单页
+    ≤1400 根，窗口在这里筛）。同花顺两帧（none+backward）算因子，与
+    akshare 两帧同一口径。交出的 Bar 是**原始价**——`read_kline` 本就是
+    不复权口径，不需要组合根再换算。失败一律收敛成空：退回读盘兜底还是开
     天窗是调用方（`read_kline`）的决定，本层只负责「这次源给没给」。
     """
     _arm_socket_timeout()
@@ -370,7 +416,28 @@ def make_daily_source(
         return tuple(sorted(bars, key=lambda bar: bar.trade_date))
 
     def _grab(code: str, start: date, end: date) -> tuple[Bar, ...]:
-        """一次源请求（闸内）：sina 主 → 异常/空帧降级 ngw 日线。"""
+        """一次源请求（闸内）：同花顺 → sina → ngw，任一层给出行就停。"""
+        if hithink is not None:
+            try:
+                thscode = hithink_daily.thscode_of(code)
+                start_ms = hithink_daily.ms_of_date(start)
+                end_ms = hithink_daily.ms_of_date(end)
+                raw = _hithink_rows(
+                    hithink.historical(thscode, start_ms=start_ms, end_ms=end_ms)
+                )
+                if raw:
+                    backward = _hithink_rows(
+                        hithink.historical(
+                            thscode, start_ms=start_ms, end_ms=end_ms, adjust="backward"
+                        )
+                    )
+                    bars = _to_bars(
+                        hithink_daily.historical_drafts(raw, backward, symbol=code)
+                    )
+                    if bars:
+                        return bars
+            except Exception:
+                pass  # 同花顺没给（限流/业务错/代码不认）：落回 sina，不开天窗
         try:
             rows = akshare_fetch.daily_frame(code, start, end)
         except Exception:
@@ -406,15 +473,18 @@ def make_index_daily_source(
     clock: Callable[[], float] = time.monotonic,
     now: Callable[[], datetime] = datetime.now,
     sleeper: Callable[[float], None] = time.sleep,
+    hithink: HithinkLike | None = None,
     rate_per_min: float = RATE_PER_MIN,
 ) -> IndexDailySource:
     """造指数日K活取源：给 K线查询的指数页用，护栏与个股日K同一套（`_guarded_daily`）。
 
-    sina 指数日线（akshare `stock_zh_index_daily`）单源——ngw 的 innercode 是个股
-    代码空间，指数没有第二源，失败就回空、由 `read_kline` 退回参考表 `index_daily`。
-    交出的是 BarDraft（源不给成交额，`amount=None`，见 `prompt.IndexDailySource`），
-    价格是原始点位、`volume` 已换成手。窗口由调用方给（缠论 500 根前文靠它），
-    源回全史、抓取层按窗口筛。
+    优先级（ADR-0027 修订）：同花顺指数日线（注入了才启用；中证指数缺席时
+    业务错误/空帧落回）→ sina 指数日线（akshare `stock_zh_index_daily`）→
+    回空由 `read_kline` 退回参考表 `index_daily`。ngw 的 innercode 是个股
+    代码空间，指数没有那条兜底。交出的是 BarDraft（sina 不给成交额，
+    `amount=None`；同花顺给 turnover，照收——见 `prompt.IndexDailySource`），
+    价格是原始点位、`volume` 已换成手。窗口由调用方给（缠论 500 根前文靠它）。
+    同花顺指数历史滚动近 5 年：窗口更宽时源回业务错误，落回 sina 全史。
     """
     _arm_socket_timeout()
 
@@ -431,17 +501,15 @@ def make_index_daily_source(
             return False
         return not ohlc_violations(open_, high, low, close)
 
-    def _grab(code: str, start: date, end: date) -> tuple[BarDraft, ...]:
-        """一次源请求（闸内）：sina 指数日线 → 窗口/脏行筛 → 陈旧帧判据。"""
-        try:
-            rows = akshare_fetch.index_daily_frame(code, start, end)
-        except Exception:
-            return ()
-        drafts = tuple(
+    def _screen(
+        drafts: Sequence[BarDraft], start: date, end: date
+    ) -> tuple[BarDraft, ...]:
+        """窗口/脏行筛 + 陈旧帧判据，两源共用同一套（判据不因源而异）。"""
+        kept = tuple(
             sorted(
                 (
                     draft
-                    for draft in akshare_index_drafts(rows, symbol=code)
+                    for draft in drafts
                     if _sound(draft)
                     and draft.trade_date is not None
                     and start <= draft.trade_date <= end
@@ -449,13 +517,38 @@ def make_index_daily_source(
                 key=lambda draft: draft.trade_date or date.min,
             )
         )
-        if drafts:
-            last = drafts[-1].trade_date
+        if kept:
+            last = kept[-1].trade_date
             # 陈旧帧（模块说明规矩 3）：窗口宽到筛不空，末根明显早于窗口末端就当
             # 这次源没给——退回参考表，至少那份旧得明明白白。
             if last is not None and (end - last).days > INDEX_STALE_TOLERANCE_DAYS:
                 return ()
-        return drafts
+        return kept
+
+    def _grab(code: str, start: date, end: date) -> tuple[BarDraft, ...]:
+        """一次源请求（闸内）：同花顺指数日线 → sina → 回空退参考表。"""
+        if hithink is not None:
+            try:
+                rows = _hithink_rows(
+                    hithink.historical(
+                        code,
+                        start_ms=hithink_daily.ms_of_date(start),
+                        end_ms=hithink_daily.ms_of_date(end),
+                        index=True,
+                    )
+                )
+                drafts = _screen(
+                    hithink_daily.index_daily_drafts(rows, symbol=code), start, end
+                )
+                if drafts:
+                    return drafts
+            except Exception:
+                pass  # 中证缺席/超 5 年窗口/限流：落回 sina
+        try:
+            sina_rows = akshare_fetch.index_daily_frame(code, start, end)
+        except Exception:
+            return ()
+        return _screen(akshare_index_drafts(sina_rows, symbol=code), start, end)
 
     return _guarded_daily(_grab, clock=clock, now=now, sleeper=sleeper, rate_per_min=rate_per_min)
 

@@ -1,7 +1,10 @@
 """黄金样本抓取：把源的真实响应落成可重放的 CSV（03 §二 L2；Step 2a）。
 
-绝大多数样本来自 akshare，唯一的例外是北交所上市名单：akshare 没有 BSE 名单接口，它走 relay
-的 `stock_basic`（ADR-0013 补充决定三）。四份名单（主板/创业板/科创板/北交所）+ 两份停牌
+优先级（ADR-0027 修订，2026-12-21 用户指令"同花顺有的优先"）：名单、日历未来段、
+日线样本先走同花顺（注入 client 时），失败/没有的落回 akshare/relay 原路；分钟线与
+停牌两份同花顺没有，保持现役。样本 key 不变——换的是供数源，不是样本身份，
+manifest 的 detail 会记下实际供数源，样本漂移时分得清是源变了还是换了源。
+四份名单（主板/创业板/科创板/北交所）+ 两份停牌
 （东财区间 / 百度按日，任务 #57）合起来正是 `master.SNAPSHOT_NAMES`，**一份都不能少**——
 本文件重抓会覆盖 manifest，少抓一份就是把那份的 captured_at 抹掉，`master.captured_on`
 随即拒收，zx-daily 与 zx-site 一起起不来（2026-09-23 实测过）。这条不变量由
@@ -34,6 +37,9 @@ from typing import Any
 from zhixing_quant.config import golden_dir
 from zhixing_quant.sources.akshare import fetch
 from zhixing_quant.sources.akshare.master import SUSPENSION_SNAPSHOT_NAMES
+from zhixing_quant.sources.hithink import daily as hithink_daily
+from zhixing_quant.sources.hithink import master as hithink_master
+from zhixing_quant.sources.hithink.client import HithinkClient, HithinkUnavailable
 from zhixing_quant.sources.rows import SourceSchemaError, to_date
 
 #: 一行源数据。适配器收到的就是这个形状，样本落盘再读回来也必须是它。
@@ -244,6 +250,58 @@ def relay_listing_frame(*, relay_call: RelayCall | None = None) -> list[dict[str
     return rows
 
 
+def _hithink_listing_rows(client: HithinkClient) -> list[dict[str, Any]]:
+    """同花顺代码表全量行（code/name/list_date/exchange），四份名单共用一次请求。"""
+    return [dict(row) for row in hithink_master.listing_rows(client.tickers("a-share"))]
+
+
+def _listing_group(rows: Sequence[Mapping[str, Any]], group: str) -> list[dict[str, Any]]:
+    """按交易所/板块切名单组，与 akshare 三份 + relay 北交所同一划分。"""
+    def keep(row: Mapping[str, Any]) -> bool:
+        code = str(row.get("code") or "")
+        exchange = str(row.get("exchange") or "")
+        if group == "科创板":
+            return exchange == "SH" and code.startswith("688")
+        if group == "主板A股":
+            return exchange == "SH" and not code.startswith("688")
+        if group == "A股列表":
+            return exchange == "SZ"
+        return exchange == "BJ"
+
+    return [dict(row) for row in rows if keep(row)]
+
+
+def _hithink_daily_rows(
+    client: HithinkClient, symbol: str, start: date, end: date, adjust: str
+) -> list[dict[str, Any]]:
+    """同花顺历史日K → akshare 日线帧形状（date/open/high/low/close/volume/amount）。"""
+    code = symbol[2:] if symbol[:2] in ("sh", "sz", "bj") else symbol
+    data = client.historical(
+        hithink_daily.thscode_of(code),
+        start_ms=hithink_daily.ms_of_date(start),
+        end_ms=hithink_daily.ms_of_date(end),
+        adjust="backward" if adjust == "hfq" else "none",
+    )
+    items = data.get("item") or []
+    rows: list[dict[str, Any]] = []
+    for row in items:
+        if not isinstance(row, Mapping):
+            continue
+        day = hithink_daily.date_of_ms(row.get("date_ms"))
+        rows.append(
+            {
+                "date": day.isoformat() if day else None,
+                "open": row.get("open_price"),
+                "high": row.get("high_price"),
+                "low": row.get("low_price"),
+                "close": row.get("close_price"),
+                "volume": row.get("volume"),
+                "amount": row.get("turnover"),
+            }
+        )
+    return rows
+
+
 def _real_relay_fetch() -> RelayCall:
     """真联网的 relay 入口：只有手动跑这个脚本时才走到（CI 无网络也过得了这一层）。"""
     from zhixing_quant.sources.relay.client import fetch as relay_fetch
@@ -258,6 +316,7 @@ def build_fetchers(
     periods: tuple[str, ...] = ("5", "30", "60"),
     call: fetch.AkCall | None = None,
     relay_call: RelayCall | None = None,
+    hithink: HithinkClient | None = None,
 ) -> dict[str, Fetcher]:
     """这次抓取要落哪些样本：窗口与代码写在这一处，不散落在调用处。
 
@@ -278,10 +337,54 @@ def build_fetchers(
     """
     start, end = window
     tag = f"{start:%Y%m%d}_{end:%Y%m%d}"
+
+    def calendar_frame() -> Sequence[Row]:
+        """日历：sina 全史打底 + 同花顺未来段并集（同花顺只有滚动 1 年，
+        历史段替代不了；未来段它优先）。同花顺失败只丢未来段，不丢全史。"""
+        rows = [dict(row) for row in fetch.fetch_calendar(call=call)]
+        if hithink is not None:
+            try:
+                known = {str(row.get("trade_date"))[:10] for row in rows}
+                for item in hithink.trading_days().get("item") or []:
+                    if isinstance(item, Mapping):
+                        day = to_date(item.get("date"))
+                        if day is not None and day.isoformat() not in known:
+                            rows.append({"trade_date": day.isoformat()})
+            except Exception as exc:
+                print(f"[hithink] 日历未来段没拿到（{exc}），只落 sina 全史", file=sys.stderr)
+        return rows
+
+    listing_cache: list[dict[str, Any]] | None = None
+
+    def listing_frame(function: str, group: str) -> Sequence[Row]:
+        nonlocal listing_cache
+        if hithink is not None:
+            try:
+                if listing_cache is None:
+                    listing_cache = _hithink_listing_rows(hithink)
+                rows = _listing_group(listing_cache, group)
+                if rows:
+                    return rows
+            except Exception as exc:
+                print(f"[hithink] 名单 {group} 没拿到（{exc}），落回原源", file=sys.stderr)
+        if group == "BJ":
+            return relay_listing_frame(relay_call=relay_call)
+        return fetch.listing_frame(function, group, call=call)
+
+    def daily_frame(symbol: str, adjust: str) -> Sequence[Row]:
+        if hithink is not None:
+            try:
+                rows = _hithink_daily_rows(hithink, symbol, start, end, adjust)
+                if rows:
+                    return rows
+            except Exception as exc:
+                print(f"[hithink] 日线 {symbol} 没拿到（{exc}），落回 sina", file=sys.stderr)
+        return fetch.daily_frame(symbol, start, end, adjust=adjust, call=call)
+
     fetchers: dict[str, Fetcher] = {
-        "tool_trade_date_hist_sina": partial(fetch.fetch_calendar, call=call),
-        # 北交所名单（relay）：`master.SNAPSHOT_NAMES` 名单组的第四份，也是唯一不走 akshare 的
-        BSE_LISTING_KEY: partial(relay_listing_frame, relay_call=relay_call),
+        "tool_trade_date_hist_sina": calendar_frame,
+        # 北交所名单：同花顺优先（它有 BSE 全量），落回 relay `stock_basic`
+        BSE_LISTING_KEY: partial(listing_frame, "", "BJ"),
         # 停牌两份（任务 #57）：键进 `master.SUSPENSION_SNAPSHOT_NAMES`，缺一份 read_master 拒收
         EM_SUSPEND_KEY: partial(em_suspend_frame, call=call),
         BAIDU_SUSPEND_KEY: partial(baidu_suspend_frame, call=call),
@@ -289,11 +392,11 @@ def build_fetchers(
     # `partial` 而不是闭包：闭包捕获循环变量会让所有 key 都抓最后一只票，而 key 的名字
     # 全对得上——那种错只有 `partial` 的实参绑定才不会犯。
     for function, group in fetch.LISTINGS:
-        fetchers[f"{function}__{group}"] = partial(fetch.listing_frame, function, group, call=call)
+        fetchers[f"{function}__{group}"] = partial(listing_frame, function, group)
     for symbol in symbols:
         for adjust, name in FRAMES:
             fetchers[f"stock_zh_a_daily__{symbol}__{tag}__{name}"] = partial(
-                fetch.daily_frame, symbol, start, end, adjust=adjust, call=call
+                daily_frame, symbol, adjust
             )
         for period in periods:
             fetchers[f"stock_zh_a_minute__{symbol}__{period}min"] = partial(
@@ -307,6 +410,7 @@ def main(
     *,
     call: fetch.AkCall | None = None,
     relay_call: RelayCall | None = None,
+    hithink: HithinkClient | None = None,
 ) -> int:
     """`capture_golden.py [start end] [symbols,csv]`，默认抓 2024 年 1 月的两只票。
 
@@ -324,7 +428,12 @@ def main(
     )
     symbols = tuple(args[2].split(",")) if len(args) >= 3 else ("sh600519", "sz300750")
     out_dir = golden_dir()
-    fetchers = build_fetchers(window, symbols, call=call, relay_call=relay_call)
+    if hithink is None and call is None:
+        try:
+            hithink = HithinkClient()
+        except HithinkUnavailable as exc:
+            print(f"[hithink] {exc}；样本整批走原源", file=sys.stderr)
+    fetchers = build_fetchers(window, symbols, call=call, relay_call=relay_call, hithink=hithink)
     records = capture(fetchers, out_dir, captured_at=datetime.now())
     for record in records:
         print(f"{record['status']:5} {record['key']} rows={record['rows']}")

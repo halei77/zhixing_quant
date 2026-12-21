@@ -421,8 +421,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         recent=Recent(config.site_recent_file()),
         static_dir=served,
         minute_source=live.make_minute_source(),
-        daily_source=live.make_daily_source(),
-        index_daily_source=live.make_index_daily_source(),
+        daily_source=live.make_daily_source(hithink=live.default_hithink()),
+        index_daily_source=live.make_index_daily_source(hithink=live.default_hithink()),
         index_minute_source=live.make_index_minute_source(),
     )
     host = os.environ.get("ZX_SITE_HOST", "127.0.0.1")

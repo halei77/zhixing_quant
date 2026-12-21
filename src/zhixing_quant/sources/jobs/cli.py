@@ -13,6 +13,10 @@
 主数据与日历不在这里刷新：它们变化以周计，靠 `tools/capture_golden.py` 手动重抓。任务
 只检查日历覆盖不覆盖今天，判不出就报错（`last_trading_day`）——"静默用三个月前的日历
 跑完今天"是这里最不该发生的事。
+
+日线优先级（ADR-0027 修订）：同花顺 dump 增量优先，dump 没有的票落回 akshare
+逐只兜底；key 缺失或 dump 下载失败时响一声并整批退回 akshare（不静默，
+也不因优先源没开始就让今天没数据）。`--no-hithink` 显式关掉优先源。
 """
 
 from __future__ import annotations
@@ -24,7 +28,9 @@ from datetime import date
 from zhixing_quant.sources.akshare import fetch as akshare_fetch
 from zhixing_quant.sources.akshare.calendar import load_calendar
 from zhixing_quant.sources.akshare.master import read_master
+from zhixing_quant.sources.hithink.client import HithinkClient, HithinkUnavailable
 from zhixing_quant.sources.jobs import daily as job
+from zhixing_quant.sources.jobs.hithink_sync import build_draft_fetcher
 from zhixing_quant.sources.rows import SourceSchemaError
 from zhixing_quant.storage.quarantine import store_quarantined
 from zhixing_quant.storage.write import store_bars
@@ -69,6 +75,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=20,
         help="连败这么多只就收工（源整体宕掉时不去撞三千万次请求）",
     )
+    parser.add_argument(
+        "--no-hithink",
+        action="store_true",
+        help="关掉同花顺 dump 优先源，整批走 akshare（ADR-0027 修订的逃生门）",
+    )
     return parser
 
 
@@ -82,13 +93,27 @@ def main(argv: list[str] | None = None, *, fetcher: job.Fetcher | None = None) -
     grab = akshare_fetch.fetch_daily if fetcher is None else fetcher
     try:
         calendar = load_calendar(until=args.day)
+        master = read_master().to_master()
+        draft_fetch: job.DraftFetcher | None = None
+        if not args.no_hithink and fetcher is None:
+            try:
+                draft_fetch = build_draft_fetcher(
+                    client=HithinkClient(),
+                    master=master,
+                    calendar=calendar,
+                    symbols=args.symbols,
+                )
+            except HithinkUnavailable as exc:
+                # 优先源没开始要响，但不让今天没数据：整批退回 akshare。
+                print(f"[hithink] {exc}；今日整批退回 akshare", file=sys.stderr)
         result = job.run(
             args.day,
             fetch=grab,
             store=store_bars,
             quarantine=store_quarantined,
-            master=read_master().to_master(),
+            master=master,
             calendar=calendar,
+            draft_fetch=draft_fetch,
             symbols=args.symbols,
             limit=args.limit,
             previous_days=args.previous_days,

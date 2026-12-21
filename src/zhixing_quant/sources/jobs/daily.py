@@ -27,7 +27,7 @@ from functools import partial
 from pathlib import Path
 
 from zhixing_quant import config
-from zhixing_quant.domain.bar import Bar
+from zhixing_quant.domain.bar import Bar, BarDraft
 from zhixing_quant.domain.calendar import TradingCalendar
 from zhixing_quant.domain.security import SecurityMaster
 from zhixing_quant.quality import daily_report, gate_config
@@ -40,6 +40,11 @@ from zhixing_quant.storage.write import WriteReport
 
 #: 抓取边界：一只票、一个闭区间，返回 (不复权, 后复权) 两帧。
 Fetcher = Callable[[str, date, date], Pair]
+#: 优先源边界（ADR-0027 修订：同花顺有的优先）：一只票、一个闭区间 → 已适配的
+#: 待判定行；返回 None = 这个源没有这只票/这段数据，落回 `Fetcher` 兜底。
+#: 返回空列表与 None 不同：空 = 源说"这段就是没行"（停牌补行由供给方决定），
+#: 按当日无行记 Skipped，不再去兜底源重复确认。
+DraftFetcher = Callable[[str, date, date], list[BarDraft] | None]
 #: 告警边界：标题 + 正文。iOS 推送通道接在这里，本模块只调用不实现。
 Alert = Callable[[str, str], None]
 #: 落盘边界：一批门禁放行的行 → 落盘的账。生产上就是 `storage.write.store_bars`。
@@ -154,6 +159,7 @@ def collect(
     quarantine: QuarantineStore,
     master: SecurityMaster,
     calendar: TradingCalendar,
+    draft_fetch: DraftFetcher | None = None,
     previous_days: int = 1,
     attempts: int = 3,
     backoff: float = 5.0,
@@ -189,21 +195,27 @@ def collect(
             left = symbols[position:]
             skipped += [Skipped(symbol=s, reason=REASON_BREAKER) for s in left]
             break
-        grabbed = with_retry(
-            partial(fetch, symbol, start, day),
-            symbol,
-            attempts=attempts,
-            backoff=backoff,
-            sleep=sleep,
-            alert=alert,
-        )
-        if isinstance(grabbed, Skipped):
-            skipped.append(grabbed)
-            consecutive += 1
-            continue
+        drafts: list[BarDraft] | None = None
+        if draft_fetch is not None:
+            # 优先源（同花顺 dump）：本地已下载文件解析，不走网络重试/熔断——
+            # 它失败是整批失败（下载阶段已响），逐票重试只会把同一错误重复几千遍。
+            drafts = draft_fetch(symbol, start, day)
+        if drafts is None:
+            grabbed = with_retry(
+                partial(fetch, symbol, start, day),
+                symbol,
+                attempts=attempts,
+                backoff=backoff,
+                sleep=sleep,
+                alert=alert,
+            )
+            if isinstance(grabbed, Skipped):
+                skipped.append(grabbed)
+                consecutive += 1
+                continue
+            raw, hfq = grabbed
+            drafts = akshare_daily.daily_drafts(raw, hfq, symbol=symbol)
         consecutive = 0
-        raw, hfq = grabbed
-        drafts = akshare_daily.daily_drafts(raw, hfq, symbol=symbol)
         if not drafts:
             # 零只票不交给门禁：见 `REASON_NO_ROWS`。也不计入熔断——熔断数的是"请求在失败"，
             # 而请求成功了；整池皆空由 `DayResult.ok` 拦住，不会静悄悄。
@@ -329,6 +341,7 @@ def run(
     quarantine: QuarantineStore,
     master: SecurityMaster,
     calendar: TradingCalendar,
+    draft_fetch: DraftFetcher | None = None,
     now: datetime | None = None,
     symbols: Sequence[str] | None = None,
     limit: int | None = None,
@@ -357,6 +370,7 @@ def run(
         quarantine=quarantine,
         master=master,
         calendar=calendar,
+        draft_fetch=draft_fetch,
         previous_days=previous_days,
         attempts=attempts,
         breaker=breaker,
