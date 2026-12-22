@@ -123,6 +123,46 @@ def factors_for(
         return _factors(con, code, root=root, up_to_year=up_to_year)
 
 
+def latest_factor(symbol: str, *, root: Path | None = None) -> tuple[float, date] | None:
+    """一只票干净区末行的 `(adj_factor, trade_date)`——因子锚读口（同花顺 dump 同步用）。
+
+    只直达最新年份分区取末行，不读全部年份折阶梯：全量同步要对五千多只票逐只取锚，
+    阶梯读法等于把干净区 daily 全部打开一遍（2026-12-21 生产机就是这么被压挂的，
+    虽然那次是探针不是锚）。最新分区为空、或整年因子全空（新票先落了无因子行），
+    逐年回退到有因子的那年；一格都没有给 None，不拿 1.0 冒充（同 `Unadjustable` 的取舍）。
+
+    日期是**末行日期**，不是因子末值首次出现的日期：锚的语义是"干净区已知到哪天"，
+    锚后发生的除权事件才需要推导补上。因子长期不变时两个日期差很远，取首次出现日
+    会把锚后、窗口前的事件误判成待应用、整票因子留空报警（2026-12-22 Kevin 拍板
+    采用末行日期语义）。
+    """
+    code = normalize_code(symbol)
+    base = layout.dataset_dir(layout.DAILY, root)
+    if not base.is_dir():
+        return None
+    years = sorted(
+        (
+            int(entry.name.removeprefix("year="))
+            for entry in base.iterdir()
+            if entry.is_dir() and entry.name.removeprefix("year=").isdigit()
+        ),
+        reverse=True,
+    )
+    with duckdb.connect() as con:
+        for year in years:
+            path = layout.partition_path(code, year, root=root)
+            if not path.is_file():
+                continue
+            row: tuple[date, float] | None = con.execute(
+                "SELECT trade_date, adj_factor FROM read_parquet(?) "
+                "WHERE adj_factor IS NOT NULL ORDER BY trade_date DESC LIMIT 1",
+                [str(path)],
+            ).fetchone()
+            if row is not None:
+                return row[1], row[0]
+    return None
+
+
 def depth(dataset: str, *, root: Path | None = None) -> Cover | None:
     """整个 dataset 在盘上的覆盖范围；一格都没落过时给 None（不是"0 天"）。
 

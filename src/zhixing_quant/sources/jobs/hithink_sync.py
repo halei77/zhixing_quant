@@ -5,9 +5,10 @@
 dump 里没有的票返回 None 落回 akshare 逐只兜底；已登记停牌且 dump 缺行的票
 按日历+停牌登记补停牌行（`is_suspended` 推导，不猜——无登记不补）。
 
-因子锚：干净区该票末行因子（`storage.query.factors_for` 阶梯末点）。锚的
-日期取阶梯末点生效日——锚后发生的除权事件由推导补上；锚与窗口之间若有
-事件而窗口内无前收，推导整票放弃因子（R005 报"没有因子"），不拼凑。
+因子锚：干净区该票末行因子（`storage.query.latest_factor` 末行读口，只读
+最新年份分区，不全量折阶梯）。锚的日期取末行日期——锚后发生的除权事件
+由推导补上；锚与窗口之间若有事件而窗口内无前收，推导整票放弃因子
+（R005 报"没有因子"），不拼凑。
 新股（干净区无行且上市日在窗口内）锚 1.0。
 """
 
@@ -33,11 +34,7 @@ AnchorReader = Callable[[str], tuple[float, date] | None]
 
 def clean_zone_anchor(symbol: str) -> tuple[float, date] | None:
     """干净区末行因子锚。无行/无因子给 None（推导留空交 R005，不冒充）。"""
-    ladder = storage_query.factors_for(symbol)
-    if not ladder:
-        return None
-    last = ladder[-1]
-    return last.factor, last.effective_on
+    return storage_query.latest_factor(symbol)
 
 
 def build_draft_fetcher(

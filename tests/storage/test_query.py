@@ -287,3 +287,50 @@ def test_depth_of_an_empty_file_shell_is_none(tmp_path: Path) -> None:
     landed.unlink()
     shell.replace(landed)
     assert query.depth(layout.MINUTE_5, root=tmp_path) is None
+
+
+def test_latest_factor_anchors_on_the_last_row_date_not_first_seen(tmp_path: Path) -> None:
+    """末行读口的日期语义：因子长期不变时锚日期是末行日期，不是末值首次出现日。
+
+    首次出现日会把锚后、窗口前的除权事件误判成待应用，整票因子留空报警
+    （2026-12-22 拍板改末行日期）。这条钉住语义，别在重构里溜回阶梯末点。
+    """
+    write.store_bars(
+        [
+            bar(date(2023, 6, 1), factor=8.0),
+            bar(date(2024, 1, 2), factor=8.0),
+            bar(date(2024, 12, 31), factor=8.0),
+        ],
+        root=tmp_path,
+    )
+    assert query.latest_factor("600519", root=tmp_path) == (8.0, date(2024, 12, 31))
+
+
+def test_latest_factor_falls_back_when_the_newest_year_has_no_factor(tmp_path: Path) -> None:
+    """最新年份整年因子全空（先落了无因子行）时逐年回退，不把锚丢成 None。"""
+    write.store_bars(
+        [
+            bar(date(2024, 12, 31), factor=8.0),
+            bar(date(2025, 1, 2), factor=None),
+            bar(date(2025, 1, 3), factor=None),
+        ],
+        root=tmp_path,
+    )
+    assert query.latest_factor("600519", root=tmp_path) == (8.0, date(2024, 12, 31))
+
+
+def test_latest_factor_skips_null_factor_rows_inside_the_newest_year(tmp_path: Path) -> None:
+    """同一年里末行因子为空、前面有因子：取该年最后一个有因子的行。"""
+    write.store_bars(
+        [bar(DAY1, factor=8.0), bar(DAY2, factor=None)],
+        root=tmp_path,
+    )
+    assert query.latest_factor("600519", root=tmp_path) == (8.0, DAY1)
+
+
+def test_latest_factor_without_any_row_is_none(tmp_path: Path) -> None:
+    """没落过盘/全无因子给 None，不拿 1.0 冒充（锚推导留空交 R005）。"""
+    assert query.latest_factor("600519", root=tmp_path) is None
+    write.store_bars([bar(DAY1, factor=None)], root=tmp_path)
+    assert query.latest_factor("600519", root=tmp_path) is None
+    assert query.latest_factor("600520", root=tmp_path) is None
